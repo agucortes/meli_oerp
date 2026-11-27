@@ -2404,56 +2404,36 @@ class mercadolibre_shipment(models.Model):
 class AccountInvoice(models.Model):
     _inherit = acc_inv_model
 
-    @api.model
     def _get_shipment(self):
-        ret = {}
-        ret["shipping_id"] = ''
-        ret["pdfimage_filename"] = ''
-        ret["pdfimage_file"] = ''
-        ret["receiver_address_name"] = ''
-        ret["receiver_address_line"] = ''
-        ret["receiver_address_phone"] = ''
-        ret["receiver_city"] = ''
-        ret["receiver_state"] = ''
-        ret["tracking_method"] = ''
-        if (self.origin):
-            order = self.env["sale.order"].search([('name','=',self.origin)])
-            if (order.id):
-                #_logger.info("Order found in _get_shipment:"+str(order.name))
-                #if (order.meli_order_id)
-                if (order.meli_shipment):
-                    shipment = order.meli_shipment
-                    ret["shipping_id"] = order.meli_shipment.shipping_id
-                    ret["pdfimage_filename"] = shipment.pdfimage_filename
-                    ret["pdfimage_file"] = shipment.pdfimage_file
-                    ret["receiver_address_name"] = shipment.receiver_address_name
-                    ret["receiver_address_line"] = shipment.receiver_address_line
-                    ret["receiver_address_phone"] = (shipment.receiver_address_phone and not "XXXX" in shipment.receiver_address_phone and shipment.receiver_address_phone)
-                    ret["receiver_city"] = shipment.receiver_city
-                    ret["receiver_state"] = shipment.receiver_state
-                    ret["tracking_method"] = shipment.tracking_method
-
-                    ret["items"] = []
-                    for order_item in shipment.order.order_items:
-                        ret["items"].append({'quantity':order_item.quantity, 'name': order_item.posting_id.product_id.name})
-
-                else:
-                    #_logger.info("No meli_shipping_id found for:"+str(order.meli_shipping_id))
-                    pass;
-            else:
-                #_logger.info("No order found for:"+str(self.origin))
-                pass;
+        """Read-only contract consumed by the invoice shipment report."""
+        self.ensure_one()
+        keys = ('shipping_id', 'pdfimage_filename', 'pdfimage_file',
+                'receiver_address_name', 'receiver_address_line', 'receiver_address_phone',
+                'receiver_city', 'receiver_state', 'tracking_method')
+        ret = dict.fromkeys(keys, '')
+        ret['items'] = []
+        shipment = self._get_meli_shipment()
+        if not shipment:
+            return ret
+        ret.update({key: shipment[key] or '' for key in keys})
+        if 'XXXX' in ret['receiver_address_phone']:
+            ret['receiver_address_phone'] = ''
+        for item in (shipment.orders or shipment.order).mapped('order_items'):
+            product = item.product_id or item.posting_id.product_id
+            ret['items'].append({'quantity': item.quantity,
+                                 'name': product.name or item.order_item_title or ''})
         return ret
 
-    @api.model
     def _get_meli_shipment(self):
-        ret = False
-        if (self.origin):
-            order = self.env["sale.order"].search([('name','=',self.origin)])
-            if (order.id):
-                #_logger.info("Order found in _get_shipment:"+str(order.name))
-                #if (order.meli_order_id)
-                if (order.meli_shipment):
-                    return order.meli_shipment
-
-        return ret
+        """Prefer invoice sale-line links; never guess across companies or sales."""
+        self.ensure_one()
+        orders = self.invoice_line_ids.sale_line_ids.order_id
+        if not orders and self.invoice_origin:
+            orders = self.env['sale.order'].search([
+                ('name', '=', self.invoice_origin), ('company_id', '=', self.company_id.id)], limit=2)
+        if len(orders) != 1 or orders.company_id != self.company_id:
+            return False
+        shipment = orders.meli_shipment
+        if shipment and shipment.company_id and shipment.company_id != self.company_id:
+            return False
+        return shipment or False

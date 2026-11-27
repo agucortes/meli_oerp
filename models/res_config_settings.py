@@ -6,6 +6,17 @@ _log = getLogger(__name__)
 class ResConfigSettings(models.TransientModel):
     _inherit = 'res.config.settings'
 
+    mercadolibre_pricelist = fields.Many2one(
+        'product.pricelist', string='Lista de precios de Mercado Libre',
+        related='company_id.mercadolibre_pricelist', readonly=False,
+        check_company=True,
+    )
+    mercadolibre_pricelist_usd = fields.Many2one(
+        'product.pricelist', string='Lista de precios para publicaciones en USD',
+        related='company_id.mercadolibre_pricelist_usd', readonly=False,
+        check_company=True,
+    )
+
     mercadolibre_client_id = fields.Char(
         string='Client Id', 
         help='Client ID', 

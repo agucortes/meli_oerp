@@ -44,7 +44,8 @@
         'views/notifications_view.xml',
         'views/meli_proxy_audit_view.xml',
         'views/res_config_settings.xml',
-        'wizard/meli_consult_category_wizard.xml'
+        'wizard/meli_consult_category_wizard.xml',
+        'views/meli_navigation.xml'
     ],
     'price': '350.00',
     'currency': 'EUR',

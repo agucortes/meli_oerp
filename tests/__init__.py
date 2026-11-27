@@ -54,3 +54,4 @@ from . import test_157_cancel_guard_repair
 from . import test_s02_shipment_orm
 from . import test_settings_orm
 from . import test_s03_shipment_orm
+from . import test_s04_shipment_flow

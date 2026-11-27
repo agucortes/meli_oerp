@@ -93,7 +93,12 @@
     </record>
 
 
-    <menuitem id="menu_meli" name="MercadoLibre" parent="sale.sale_menu_root" sequence="16"/>
+    <record id="menu_meli" model="ir.ui.menu">
+        <field name="name">Mercado Libre</field>
+        <field name="parent_id" eval="False"/>
+        <field name="sequence">16</field>
+        <field name="web_icon">meli_oerp,static/description/icon.png</field>
+    </record>
 
     <menuitem id="menu_meli_postings"
         action="action_meli_postings_tree"

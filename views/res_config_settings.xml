@@ -3,28 +3,46 @@
     <record id="view_conf_settings_meli_form" model="ir.ui.view">
         <field name="name">meli.settings.view</field>
         <field name="model">res.config.settings</field>
-        <field name="inherit_id" ref="sale_management.res_config_settings_view_form"/>
+        <field name="inherit_id" ref="base.res_config_settings_view_form"/>
         <field name="arch" type="xml">
-            <xpath expr="//block[@name='catalog_setting_container']" position="after">
-                <block title="Credenciales Mercado Libre" name="mercadolibre_credentials">
-                    <setting name="mercadolibre_client_id" string="Client ID" type="char">
-                        <field name="mercadolibre_client_id"/>
-                    </setting> 
-                    <setting name="mercadolibre_secret_key" string="Secret Key" type="char">
-                        <field name="mercadolibre_secret_key" password="True"/>
-                    </setting> 
-                    <setting name="mercadolibre_access_token" string="Access Token" type="char">
-                        <field name="mercadolibre_access_token" password="True"/>
-                    </setting> 
-                    <setting name="mercadolibre_refresh_token" string="Refresh Token" type="char">
-                        <field name="mercadolibre_refresh_token" password="True"/>
-                    </setting>
-                    <setting name="meli_api_url" string="URL de la API de Mercado Libre" type="char"
-                              groups="base.group_system"
-                              help="Oficial: https://api.mercadolibre.com. Otra dirección = reverse proxy de rescate: cada uso queda registrado y con Nivel de seguridad Alto se ignora.">
-                        <field name="meli_api_url" groups="base.group_system"/>
-                    </setting>
-                </block>
+            <xpath expr="//form" position="inside">
+                <app name="meli_oerp" string="Mercado Libre" data-string="Mercado Libre" groups="base.group_system">
+                    <block title="Credenciales Mercado Libre" name="mercadolibre_credentials">
+                        <setting name="mercadolibre_client_id" string="Client ID" type="char">
+                            <field name="mercadolibre_client_id"/>
+                        </setting>
+                        <setting name="mercadolibre_secret_key" string="Secret Key" type="char">
+                            <field name="mercadolibre_secret_key" password="True"/>
+                        </setting>
+                        <setting name="mercadolibre_access_token" string="Access Token" type="char">
+                            <field name="mercadolibre_access_token" password="True"/>
+                        </setting>
+                        <setting name="mercadolibre_refresh_token" string="Refresh Token" type="char">
+                            <field name="mercadolibre_refresh_token" password="True"/>
+                        </setting>
+                        <setting name="meli_api_url" string="URL de la API de Mercado Libre" type="char"
+                                  groups="base.group_system"
+                                  help="Oficial: https://api.mercadolibre.com. Otra dirección = reverse proxy de rescate: cada uso queda registrado y con Nivel de seguridad Alto se ignora.">
+                            <field name="meli_api_url" groups="base.group_system"/>
+                        </setting>
+                    </block>
+                    <block title="Precios de publicación" name="mercadolibre_prices">
+                        <setting name="mercadolibre_pricelist" string="Lista de precios de Mercado Libre"
+                                 company_dependent="1"
+                                 help="Seleccioná la lista de precios de Odoo que se utilizará para calcular los precios de publicación de esta compañía.">
+                            <field name="mercadolibre_pricelist"
+                                   domain="['|', ('company_id', '=', False), ('company_id', '=', company_id)]"
+                                   options="{'no_create': True, 'no_create_edit': True}"/>
+                        </setting>
+                        <setting name="mercadolibre_pricelist_usd" string="Lista alternativa para publicaciones en USD"
+                                 company_dependent="1"
+                                 help="Opcional. Conserva la configuración del conector para publicaciones en dólares; si está vacía se utiliza la lista principal.">
+                            <field name="mercadolibre_pricelist_usd"
+                                   domain="[('currency_id.name', '=', 'USD'), '|', ('company_id', '=', False), ('company_id', '=', company_id)]"
+                                   options="{'no_create': True, 'no_create_edit': True}"/>
+                        </setting>
+                    </block>
+                </app>
             </xpath>
         </field>
     </record>

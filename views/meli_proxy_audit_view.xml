@@ -50,7 +50,7 @@
             </field>
         </record>
 
-        <menuitem id="menu_meli" name="MercadoLibre" parent="sale.sale_menu_root" sequence="16"/>
+        <!-- menu_meli is defined once in posting_view.xml. -->
 
         <menuitem id="menu_meli_proxy_audit"
             action="action_meli_proxy_audit"

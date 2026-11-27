@@ -11,6 +11,7 @@ from pathlib import Path
 import socket
 import sys
 import tempfile
+import traceback
 import uuid
 from unittest.mock import patch
 
@@ -79,7 +80,47 @@ try:
                     '--test-enable', '--test-tags=' + os.environ.get('ACODE_TEST_TAGS', 'acode_s02'),
                     '--stop-after-init', '--max-cron-threads=0', '--no-http',
                     '--log-level=test', '--db-filter=^' + name + '$']
-        main()
+        if os.environ.get('ACODE_VALIDATE_UPGRADE') == '1':
+            # Fork only before starting Odoo: no live registry/PG connection exists
+            # in this parent. Each phase gets a fresh process and the same network
+            # guard; only this parent owns creation/deletion of the disposable DB.
+            for phase in ('install', 'seed', 'update', 'verify'):
+                print('S04 PHASE:', phase, flush=True)
+                pid = os.fork()
+                if pid == 0:
+                    code = 0
+                    try:
+                        if phase in ('install', 'update'):
+                            if phase == 'update':
+                                flag = sys.argv.index('-i')
+                                sys.argv[flag:flag + 2] = ['-u', 'meli_oerp']
+                            main()
+                        else:
+                            from _s04_upgrade_support import seed, verify
+                            args = sys.argv[1:]
+                            flag = args.index('-i')
+                            del args[flag:flag + 2]
+                            args = [a for a in args if a != '--test-enable' and not a.startswith('--test-tags=')]
+                            odoo.tools.config.parse_config(args)
+                            registry = odoo.modules.registry.Registry.new(name)
+                            with registry.cursor() as cr:
+                                env = odoo.api.Environment(cr, odoo.SUPERUSER_ID, {})
+                                (seed if phase == 'seed' else verify)(env)
+                    except SystemExit as exc:
+                        code = exc.code if isinstance(exc.code, int) else int(bool(exc.code))
+                    except BaseException:
+                        traceback.print_exc()
+                        code = 1
+                    sys.stdout.flush()
+                    sys.stderr.flush()
+                    os._exit(code)
+                _, status = os.waitpid(pid, 0)
+                code = os.waitstatus_to_exitcode(status)
+                if code:
+                    raise SystemExit(code if code > 0 else 1)
+                print('S04 PHASE PASSED:', phase, flush=True)
+        else:
+            main()
 finally:
     import odoo.sql_db
     odoo.sql_db.close_all()
