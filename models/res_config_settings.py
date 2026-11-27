@@ -30,12 +30,6 @@ class ResConfigSettings(models.TransientModel):
         related="company_id.mercadolibre_refresh_token",
         readonly=False
     )
-    mercadolibre_sending_message_to_customer = fields.Boolean(
-        string='Activate sending message to customer',
-        help='Activate sending message to customer',
-        related='company_id.mercadolibre_sending_message_to_customer',
-        readonly=False
-    )
     meli_api_url = fields.Char(
         string='URL de la API de Mercado Libre',
         related='company_id.meli_api_url',

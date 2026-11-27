@@ -34,6 +34,13 @@ class ResPartner(models.Model):
     # contacto. Si la direccion actual no coincide, se edito a mano y la sincronizacion no la pisa.
     meli_address_sync_hash = fields.Char('Huella direccion ML', copy=False, readonly=True)
 
+    def _handle_first_contact_creation(self):
+        # Odoo 18 normally promotes the first child's address to an empty parent.
+        # A shipment destination is not evidence of the buyer's fiscal address.
+        if self.env.context.get('acode_meli_delivery_address') and self.type == 'delivery' and self.parent_id:
+            return
+        return super()._handle_first_contact_creation()
+
     def _meli_address_values(self):
         self.ensure_one()
         vals = {}

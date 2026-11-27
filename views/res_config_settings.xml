@@ -19,9 +19,6 @@
                     <setting name="mercadolibre_refresh_token" string="Refresh Token" type="char">
                         <field name="mercadolibre_refresh_token" password="True"/>
                     </setting>
-                    <setting name="mercadolibre_sending_message_to_customer" string="Activar/desactivar envio de mensaje a cliente" type="boolean">
-                        <field name="mercadolibre_sending_message_to_customer"/>
-                    </setting>
                     <setting name="meli_api_url" string="URL de la API de Mercado Libre" type="char"
                               groups="base.group_system"
                               help="Oficial: https://api.mercadolibre.com. Otra dirección = reverse proxy de rescate: cada uso queda registrado y con Nivel de seguridad Alto se ignora.">

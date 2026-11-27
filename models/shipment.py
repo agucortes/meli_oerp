@@ -27,6 +27,14 @@ from .import_lock import meli_import_guard as _meli_import_guard
 
 import json
 import hashlib
+import math
+import ast
+from copy import deepcopy
+from .shipment_contract import (
+    ShipmentContractError, normalize_shipment, normalize_shipment_orders,
+    normalize_history, normalize_datetime, associate_shipment_items, shipment_actionable,
+    normalize_shipment_costs,
+)
 
 import logging
 _logger = logging.getLogger(__name__)
@@ -487,8 +495,10 @@ class mercadolibre_shipment(models.Model):
     date_created = fields.Datetime(string='Creation date')
     last_updated = fields.Datetime(string='Last updated')
 
-    order_cost = fields.Float(string='Order Cost')
-    base_cost = fields.Float(string='Base Cost')
+    order_cost = fields.Float(string='Order Cost (historical)',
+        help='Dato histórico: sin equivalencia confirmada en el contrato nuevo. Un cero por defecto no confirma un costo.')
+    base_cost = fields.Float(string='Base Cost (historical)',
+        help='Dato histórico: no se sustituye por gross_amount ni declared_value del contrato nuevo.')
     shipping_amount = fields.Float(string='Shipping Amount')
     shipping_cost = fields.Float(string='Shipping Cost')
     shipping_seller_cost = fields.Float(string='Shipping Seller Cost')
@@ -644,6 +654,9 @@ class mercadolibre_shipment(models.Model):
     def write(self, vals):
         old_limit = {r.id: r.estimated_handling_limit for r in self}
         res = super().write(vals)
+        if self.env.context.get('meli_shipment_operational') and 'tracking_number' in vals:
+            for shipment in self:
+                shipment._meli_sync_picking_tracking(shipment.sale_order)
         if 'estimated_handling_limit' in vals:
             for rec in self:
                 new_val = rec.estimated_handling_limit
@@ -694,11 +707,15 @@ class mercadolibre_shipment(models.Model):
         """
         if not sorder or not sorder.id:
             return 0
+        if self.company_id and self.company_id != sorder.company_id:
+            return 0
         tracking = self.tracking_number
         if not tracking:
             return 0
         pickings = self.env["stock.picking"].search([
             ('sale_id', '=', sorder.id),
+            ('company_id', '=', sorder.company_id.id),
+            ('state', '!=', 'cancel'),
             ('picking_type_id.code', '=', 'outgoing'),
         ])
         updated = 0
@@ -708,7 +725,7 @@ class mercadolibre_shipment(models.Model):
                 updated += 1
         return updated
 
-    def _meli_pack_receiver_cost(self, meli, ship_id, rcosts, seller_id=None):
+    def _meli_pack_receiver_cost(self, meli, ship_id, rcosts, seller_id=None, company=None, strict=False):
         """[#caso-K02/#caso-K21/#caso-K22] Flete del comprador que COBRO el vendedor (shipping_receiver_cost).
 
         Un GET a MercadoPago (/v1/payments/search?external_reference=<envio>, token en el header,
@@ -733,10 +750,14 @@ class mercadolibre_shipment(models.Model):
                                     ship_id, getattr(resp, 'status_code', None))
             except Exception as e:
                 _logger.warning("MELI envio %s: consulta MP del flete cobrado fallo (%s); no se asume nada", ship_id, e)
+        if strict and (collected is None or not math.isfinite(collected) or collected < 0):
+            # No evidence of collection: caller preserves stored amounts and defers economics.
+            return None
         previous = None
         if collected is None:
-            self.env.cr.execute("SELECT shipping_receiver_cost FROM mercadolibre_shipment WHERE shipping_id=%s LIMIT 1",
-                                (str(ship_id),))
+            self.env.cr.execute("SELECT shipping_receiver_cost FROM mercadolibre_shipment "
+                                "WHERE shipping_id=%s AND company_id=%s AND sender_id=%s LIMIT 1",
+                                (str(ship_id), (company or self.env.company).id, str(seller_id)))
             row = self.env.cr.fetchone()
             previous = row[0] if row else None
             _logger.warning("MELI envio %s: shipping_receiver_cost sin dato de cobro, queda %s",
@@ -750,7 +771,7 @@ class mercadolibre_shipment(models.Model):
         sale.order._meli_shipping_missing_in_paid para el importe a facturar.
         - mercadolibre_use_payment_shipping_amount = True (default): el shipping_amount
           de los pagos aprobados (MercadoPago) — lo efectivamente cobrado como envio.
-        - = False: shipping_option.cost del envio (costo para el comprador; list_cost es
+        - = False: lead_time.cost del envio (costo para el comprador; list_cost es
           el costo lleno).
         - En ambos, si eso da 0: receiver.cost de /shipments/{id}/costs NETO de lo que
           cubre el vendedor (receiver_buyer_cost: envio gratis subsidiado => 0, un cliente).
@@ -818,6 +839,30 @@ class mercadolibre_shipment(models.Model):
                 return found
         return product_obj
 
+    def _meli_sync_delivery_partner(self, sorder, receiver=None, config=None):
+        """Sync only delivery data; fiscal/buyer contacts and manual locks stay intact."""
+        self.ensure_one()
+        if not sorder or (self.company_id and sorder.company_id != self.company_id):
+            return None
+        if not receiver or not receiver.get('address_line'):
+            return sorder.partner_shipping_id
+        if (sorder.locked or sorder.state == 'done' or sorder.meli_update_forbidden
+                or sorder._meli_address_locked('partner_shipping_id')
+                or not config or not config.mercadolibre_cron_get_orders_shipment_client):
+            return sorder.partner_shipping_id
+        current = sorder.partner_shipping_id
+        # Never update the fiscal/main contact through the delivery path.
+        target = current if (current.type == 'delivery' and current != sorder.partner_invoice_id
+                             and current != sorder.partner_id) else None
+        delivery = self.partner_delivery_id(sorder.partner_id, receiver, config,
+                                            delivery_partner=target)
+        if delivery:
+            vals = {}
+            sorder._meli_merge_ml_addresses(vals, shipping_partner=delivery)
+            if vals:
+                sorder.write(vals)
+        return delivery
+
     def _update_sale_order_shipping_info( self, order, meli=None, config=None ):
 
         company = (config and 'company_id' in config._fields and config.company_id) or ("company_id" in self._fields and self.company_id) or self.env.user.company_id
@@ -831,6 +876,12 @@ class mercadolibre_shipment(models.Model):
         for shipment in self:
             #_logger.info("_update_sale_order_shipping_info")
             sorder = shipment.sale_order
+            if not sorder or (shipment.company_id and shipment.company_id != sorder.company_id):
+                continue
+            shipment._meli_sync_picking_tracking(sorder)
+            receiver = self.env.context.get('meli_shipment_receiver') if 'meli_shipment_receiver' in self.env.context else (
+                self.env['mercadolibre.orders']._meli_receiver_from_shipment(shipment))
+            shipment._meli_sync_delivery_partner(sorder, receiver=receiver, config=config)
 
             if (sorder.state in ['done']) or ("locked" in sorder._fields and sorder.locked):
                 # Order is locked/done: skip structural changes (carrier, delivery line
@@ -892,29 +943,6 @@ class mercadolibre_shipment(models.Model):
             #order.shipping_seller_cost = shipment.shipping_seller_cost
             order.shipping_list_cost = shipment.shipping_list_cost
             order.shipment_logistic_type = shipment.logistic_type or shipment.mode
-
-            if (sorder.partner_shipping_id):
-                partner_shipping_id = sorder.partner_shipping_id
-                # [#caso-K03 cliente A] no se pisa la direccion si la entrega del pedido se cambio a mano o si el
-                # contacto se edito a mano (huella distinta de la ultima que escribio la sincronizacion)
-                if (partner_shipping_id and "meli_update_forbidden" in partner_shipping_id._fields and not partner_shipping_id.meli_update_forbidden):
-                    if sorder._meli_address_locked('partner_shipping_id'):
-                        _logger.info("MELI #caso-K03 SO %s: contacto de entrega id=%s fijado/editado a mano, no se actualiza desde ML",
-                                     sorder.name, partner_shipping_id.id)
-                    else:
-                        _ship_addr = {
-                            'street': shipment.receiver_address_line,
-                            'street2': shipment.receiver_address_comment,
-                            'city': shipment.receiver_city,
-                        }
-                        if shipment.receiver_address_phone and not ("XXXX" in shipment.receiver_address_phone):
-                            # [#caso-K17] phone Y mobile (sin pisar un mobile cargado a mano)
-                            _ship_addr.update(self.env['mercadolibre.orders']._meli_phone_mobile_vals(
-                                shipment.receiver_address_phone, partner_shipping_id ))
-                        if any((partner_shipping_id[k] or False) != (v or False) for k, v in _ship_addr.items()):
-                            partner_shipping_id.write(_ship_addr)
-                        partner_shipping_id._meli_address_mark_synced()
-                #sorder.partner_id.state = ships.receiver_state
 
             ship_name = shipment.tracking_method or (shipment.mode=="me1" and "ME1 - zip") or (shipment.mode=="custom" and "Personalizado")  or (shipment.logistic_type=="self_service" and "Personalizado MFlex")
 
@@ -1335,9 +1363,9 @@ class mercadolibre_shipment(models.Model):
             out[key] = value
         return _meli_partner_vals_changed(deliv_id, out)
 
-    def partner_delivery_id( self, partner_id=None, Receiver=None, config=None ):
+    def partner_delivery_id( self, partner_id=None, Receiver=None, config=None, delivery_partner=None ):
         #_logger.info("Processing partner_delivery_id for partner:"+str(partner_id and partner_id.name)+" Receiver:"+str(Receiver)+" config:"+str(config) )
-        if (not Receiver or not partner_id):
+        if (not Receiver or not Receiver.get("address_line") or not partner_id):
             _logger.info("partner_delivery_id > no Partner or no Receiver")
             return None
 
@@ -1345,15 +1373,18 @@ class mercadolibre_shipment(models.Model):
             #_logger.info("Processing partner_delivery_id no config.mercadolibre_cron_get_orders_shipment_client")
             return None
 
+        company = (config and 'company_id' in config._fields and config.company_id) or config or self.env.company
+        if partner_id.company_id and partner_id.company_id != company:
+            return None
+        if delivery_partner and (delivery_partner.parent_id != partner_id or
+                delivery_partner.type != 'delivery' or
+                (delivery_partner.company_id and delivery_partner.company_id != company)):
+            return None
+        if delivery_partner and (delivery_partner.meli_update_forbidden or delivery_partner._meli_address_manually_edited()):
+            return delivery_partner
         orders_obj = self.env['mercadolibre.orders']
 
         partner_shipping_id = None
-
-        deliv_id = self.env["res.partner"].search([("parent_id","=",partner_id.id),
-                                                ("type","=","delivery"),
-                                                #('street','=',partner_id.street)
-                                                ],
-                                            limit=1)
 
         #_logger.info("partner_delivery_id > Receiver: "+str(Receiver) )
 
@@ -1365,8 +1396,10 @@ class mercadolibre_shipment(models.Model):
         pdelivery_fields = {
             "type": "delivery",
             "parent_id": partner_id.id,
+            'company_id': company.id,
             'name': receiver_name,
             'street': Receiver['address_line'],
+            'street2': Receiver.get('comment'),
             #'street2': meli_buyer_fields['name'],
             'city': orders_obj.city(Receiver),
             'country_id': orders_obj.country(Receiver),
@@ -1387,18 +1420,23 @@ class mercadolibre_shipment(models.Model):
         pdelivery_fields.update(orders_obj.fix_locals(Receiver))
         
         #TODO: agregar un campo para diferencia cada delivery res partner al shipment y orden asociado, crear un binding usando values diferentes... y listo
-        deliv_id = self.env["res.partner"].search([("parent_id","=",pdelivery_fields['parent_id']),
+        deliv_id = delivery_partner or self.env["res.partner"].search([("parent_id","=",pdelivery_fields['parent_id']),
                                                     ("type","=","delivery"),
+                                                    ('company_id', 'in', [False, company.id]),
                                                     ('street','=',pdelivery_fields['street'])],
                                                     limit=1)
         
         deliv_id = deliv_id or self._get_or_create_delivery_address( parent_partner=partner_id, shipping_vals=pdelivery_fields  )
+        if deliv_id and deliv_id.company_id and deliv_id.company_id != company:
+            deliv_id = self.env['res.partner']
+        if deliv_id and deliv_id.meli_update_forbidden:
+            return deliv_id
 
         if not deliv_id or len(deliv_id)==0:
             #_logger.info("Create partner delivery")
             respartner_obj = self.env['res.partner']
             try:
-                deliv_id = respartner_obj.create(pdelivery_fields)
+                deliv_id = respartner_obj.with_context(acode_meli_delivery_address=True).create(pdelivery_fields)
                 if deliv_id:
                     #_logger.info("Created Res Partner Delivery "+str(deliv_id))
                     deliv_id._meli_address_mark_synced()  # [#caso-K03]
@@ -1415,8 +1453,8 @@ class mercadolibre_shipment(models.Model):
             try:
                 hchanges = False
                 del pdelivery_fields["parent_id"]
-                del pdelivery_fields["country_id"]
-                del pdelivery_fields["state_id"]
+                if not Receiver.get('receiver_name'):
+                    pdelivery_fields.pop('name', None)
                 del pdelivery_fields["type"]
                 # [#caso-K17] no pisar un mobile cargado a mano (distinto del phone)
                 if "mobile" in pdelivery_fields and "mobile" not in orders_obj._meli_phone_mobile_vals( pdelivery_fields.get("phone"), deliv_id ):
@@ -1440,14 +1478,200 @@ class mercadolibre_shipment(models.Model):
         #_logger.info("Processing partner_delivery_id partner_shipping_id:"+str(partner_shipping_id and partner_shipping_id.name) )
         return partner_shipping_id
 
+    def _meli_get_shipment_resource(self, meli, ship_id, resource='', *,
+                                    headers=None, timeout=20, cache=None):
+        """One NoSDK GET, immediately detached. Cache belongs to one operation only."""
+        if resource not in ('', 'items', 'orders', 'costs', 'history', 'lead_time', 'sla'):
+            raise ShipmentContractError('resource', 'unsupported_resource')
+        ship_id = str(ship_id)
+        if not ship_id or not ship_id.isascii() or not ship_id.isalnum():
+            raise ShipmentContractError('shipment.id', 'invalid_identifier')
+        if not callable(getattr(meli, 'snapshot', None)):
+            raise ShipmentContractError('transport', 'snapshot_required')
+        # Client identity scopes seller, host and token without storing secrets in cache keys.
+        key = (id(meli), ship_id, resource)
+        if cache is not None and key in cache:
+            return deepcopy(cache[key])
+        request_headers = {k: v for k, v in (headers or {}).items()
+                           if k.lower() not in ('authorization', 'x-format-new', 'x-new-domain')}
+        request_headers['x-format-new'] = 'true'
+        if resource == 'orders':
+            request_headers['X-New-Domain'] = 'true'
+        path = '/shipments/' + ship_id + ('/' + resource if resource else '')
+        meli.get(path, {'access_token': meli.access_token, 'timeout': timeout},
+                 extra_headers=request_headers)
+        result = meli.snapshot()
+        if result is None:
+            raise ShipmentContractError('transport', 'missing_snapshot')
+        if cache is not None:
+            cache[key] = deepcopy(result)
+        return result
+
+    def _meli_shipment_resource_json(self, meli, ship_id, resource='', **kwargs):
+        snapshot = self._meli_get_shipment_resource(meli, ship_id, resource, **kwargs)
+        if snapshot.status_code != 200 or not snapshot.ok or not snapshot.json_valid:
+            code = ('no_content' if snapshot.status_code == 204 else
+                    snapshot.error_kind or 'unexpected_status')
+            # Safe diagnostics: never include a response body or token.
+            raise ShipmentContractError(resource or 'shipment',
+                                        '%s_http_%s' % (code, snapshot.status_code))
+        return snapshot.json()
+
+    def _meli_shipment_receiver(self, meli, ship_id, cache=None, seller_id=None):
+        raw = self._meli_shipment_resource_json(meli, ship_id, cache=cache)
+        normalized = normalize_shipment(raw, expected_id=ship_id)
+        sender = normalized['values'].get('sender_id')
+        if sender is not None and str(sender) != str(seller_id):
+            raise ShipmentContractError('origin.sender_id', 'seller_mismatch')
+        if not shipment_actionable(normalized):
+            raise ShipmentContractError('shipment', 'unknown_or_incomplete_logistics')
+        receiver = normalized['receiver']
+        # Existing contact consumers require a usable street and named locations.
+        if not receiver or not receiver.get('address_line'):
+            return None
+        return receiver
+
+    def _meli_passive_shipment(self, order, company, seller):
+        """Explicit local PASIVA producer; never accepts a legacy HTTP payload."""
+        members = self.env['mercadolibre.orders'].search([
+            ('pack_id', '=', order.pack_id), ('company_id', '=', company.id),
+            ('shipping_id', '=', order.shipping_id)]) if order.pack_id else order
+        refs, items = [], []
+        for member in members:
+            for line in member.order_items:
+                variation = line.order_item_variation_id or None
+                ref = dict(order_id=member.order_id, pack_id=member.pack_id or None,
+                           item_id=line.order_item_id, variation_id=variation,
+                           seller_id=seller, requested_quantity=line.quantity)
+                refs.append(ref)
+                items.append(dict(item_id=line.order_item_id, variation_id=variation,
+                                  quantity=line.quantity, description=line.order_item_title))
+        raw = dict(id=order.shipping_id, status='undefined', substatus='undefined',
+                   logistic=dict(mode='custom', type=order.shipment_logistic_type or None,
+                                 direction='forward'),
+                   destination=dict(receiver_id=order.buyer.buyer_id or None),
+                   origin=dict(sender_id=seller),
+                   lead_time=dict(cost=order.shipping_cost, list_cost=order.shipping_list_cost))
+        return raw, refs, items
+
+    def _meli_shipment_bundle(self, order, meli, config, company, cache=None):
+        """Validate all remote evidence before changing relationships or sales."""
+        ship_id = order.shipping_id
+        seller = str(config.mercadolibre_seller_id or '')
+        if not seller:
+            raise ShipmentContractError('seller', 'missing_configuration')
+        if order.company_id != company:
+            raise ShipmentContractError('order.company', 'company_mismatch')
+        passive = meli.access_token == 'PASIVA'
+        if passive:
+            raw, refs, items = self._meli_passive_shipment(order, company, seller)
+        else:
+            raw = self._meli_shipment_resource_json(meli, ship_id, cache=cache)
+            refs = self._meli_shipment_resource_json(meli, ship_id, 'orders', cache=cache)
+            items = self._meli_shipment_resource_json(meli, ship_id, 'items', cache=cache)
+        normalized = normalize_shipment(raw, expected_id=ship_id)
+        sender = normalized['values'].get('sender_id')
+        if sender is not None and sender != seller:
+            raise ShipmentContractError('origin.sender_id', 'seller_mismatch')
+        relations = normalize_shipment_orders(refs, seller)
+        if str(order.order_id) not in relations['order_ids']:
+            raise ShipmentContractError('orders', 'principal_order_missing')
+        joined = associate_shipment_items(relations, items, seller)
+        values = dict(normalized['values'])
+        costs = None
+        issues = []
+        if not passive:
+            try:
+                history = self._meli_shipment_resource_json(meli, ship_id, 'history', cache=cache)
+                values.update(normalize_history(history)['values'])
+            except ShipmentContractError as exc:
+                issues.append(str(exc))
+            if raw.get('lead_time') is None:
+                try:
+                    lead = self._meli_shipment_resource_json(meli, ship_id, 'lead_time', cache=cache)
+                    values.update(normalize_shipment(dict(raw, lead_time=lead), ship_id)['values'])
+                except ShipmentContractError as exc:
+                    issues.append(str(exc))
+            try:
+                costs = normalize_shipment_costs(self._meli_shipment_resource_json(
+                    meli, ship_id, 'costs', cache=cache), seller,
+                    receiver_id=values.get('receiver_id'))['raw']
+            except ShipmentContractError as exc:
+                issues.append(str(exc))
+                # One failed economic resource cannot replace prior confirmed amounts.
+                values.pop('shipping_cost', None)
+                values.pop('shipping_list_cost', None)
+            if (shipment_actionable(normalized) and values.get('logistic_type') != 'fulfillment'
+                    and values['status'] in ('pending', 'handling', 'ready_to_ship')):
+                try:
+                    sla = self._meli_shipment_resource_json(meli, ship_id, 'sla', timeout=5, cache=cache)
+                    date = normalize_datetime(sla.get('expected_date'), 'sla.expected_date') if isinstance(sla, dict) else None
+                    if date:
+                        values['estimated_handling_limit'] = date
+                except ShipmentContractError as exc:
+                    _logger.info('Shipment SLA pending: %s', exc)
+        for issue in issues:
+            _logger.warning('Shipment %s: partial resource, %s', ship_id, issue)
+        return dict(normalized=normalized, values=values, relations=relations,
+                    items=joined, costs=costs, seller=seller, passive=passive, issues=issues)
+
+    def _meli_resolve_shipment_orders(self, order, bundle, company):
+        """Resolve unique local orders/lines. Missing imports stay pending, under existing locks."""
+        result, lines = [], []
+        for oid in sorted(bundle['relations']['order_ids']):
+            domain = [('order_id', '=', oid), ('company_id', '=', company.id)]
+            if 'connection_account' in order._fields and order.connection_account:
+                domain.append(('connection_account', '=', order.connection_account.id))
+            records = self.env['mercadolibre.orders'].search(domain, limit=2)
+            if len(records) != 1 or records.name == records.order_id:
+                raise ShipmentContractError('orders', 'local_order_missing_or_ambiguous')
+            member = records
+            # Moldeo stores seller as Python dict text, not a res.users identifier.
+            try:
+                seller = ast.literal_eval(member.seller or '{}')
+            except (ValueError, SyntaxError):
+                seller = {}
+            if not bundle['passive'] and (not isinstance(seller, dict)
+                                         or str(seller.get('id')) != bundle['seller']):
+                raise ShipmentContractError('orders.seller', 'seller_mismatch')
+            if str(member.shipping_id) != str(order.shipping_id):
+                raise ShipmentContractError('orders.shipping_id', 'split_shipment_pending')
+            refs = [r for r in bundle['items'] if r['order_id'] == oid]
+            matched = set()
+            for ref in refs:
+                if ref['pack_id'] is not None and str(member.pack_id) != ref['pack_id']:
+                    raise ShipmentContractError('orders.pack_id', 'pack_mismatch')
+                candidates = member.order_items.filtered(lambda line:
+                    line.order_item_id == ref['item_id'] and
+                    (line.order_item_variation_id or None) == ref['variation_id'])
+                if len(candidates) != 1 or candidates.quantity != ref['requested_quantity']:
+                    raise ShipmentContractError('orders.lines', 'missing_or_split_quantity')
+                if not (candidates.product_id or candidates.posting_id.product_id):
+                    raise ShipmentContractError('orders.lines', 'product_not_available')
+                matched.add(candidates.id)
+                lines.append((member, candidates, ref))
+            if matched != set(member.order_items.ids):
+                raise ShipmentContractError('orders.lines', 'incomplete_order')
+            result.append(member)
+        return result, lines
+
     #Return shipment object based on mercadolibre.orders "order"
-    def fetch_shipment( self, order, meli=None, config=None ):
+    def fetch_shipment(self, order, meli=None, config=None, shipment_cache=None):
+        # A late ambiguous binding must roll back this fetch's writes, not leave a partial pack.
+        try:
+            with self.env.cr.savepoint():
+                return self._meli_fetch_shipment(order, meli, config, shipment_cache)
+        except ShipmentContractError as exc:
+            _logger.warning('Shipment synchronization pending: %s', exc)
+            return {'error': str(exc), 'shipment_pending': True}
+
+    def _meli_fetch_shipment(self, order, meli=None, config=None, shipment_cache=None):
         #_logger.info("ship fetch")
         company = (config and "company_id" in config._fields and config.company_id) or config or self.env.user.company_id
         if not config:
             config = company
         company_only_domain = [('company_id','=',company.id)]
-        company_none_domain = [('company_id','=',False)]  
+        company_none_domain = [('company_id','=',False)]
 
         sale_order_pack = None
         saleorder_obj = self.env['sale.order']
@@ -1475,703 +1699,424 @@ class mercadolibre_shipment(models.Model):
         # #caso-K13: el envio y la venta del CARRITO se crean una sola vez aunque dos procesos lo importen
         # a la vez (re-entrante con el lock que ya tomo orders_update_order_json). Ver import_lock.py.
         _ml_pack = ("pack_id" in order._fields and order.pack_id) or None
-        _busy = _meli_import_guard(self.env, [_ml_pack, order.order_id], [
+        _busy = _meli_import_guard(self.env, [_ml_pack, order.order_id, 'shipment:' + str(ship_id)], [
             ('mercadolibre_shipment', 'shipping_id', [ship_id]),
             ('mercadolibre_orders', 'pack_id', [_ml_pack]),
         ], label='envio %s de la orden %s' % (ship_id, order.order_id))
         if _busy:
-            return None
+            return {'error': _busy, 'shipment_pending': True}
 
-        ship_json = None
-        if meli.access_token=="PASIVA":
-            ship_json = {
-                "id": ship_id,
-                "logistic_type": order.shipment_logistic_type,
-                "order_cost": 0,
-                "base_cost": 0,
-                "date_created": "",
-                "last_updated": "",
-                "site_id": "MLM",
-                "order_id": order.order_id,
-                "mode": "custom",
-                "shipping_option": {
-                    "name": "custom",
-                    "cost": order.shipping_cost,
-                    "list_cost": order.shipping_list_cost,
-                },
-                "receiver_address": {
-                    "id": "ID_RECEPTORGLOBAL",
-                    "receiver_phone": "XXXX",
-                    "receiver_name": "RECEPTORGLOBAL",
-                    "address_line": "ADDRESSLINE",
-                    "comment": "",
-                    "street_name": "STREETNAME",
-                    "street_number": "11111",
-                    "city": { "id": "MEX", "name": "México" },
-                    "state": { "id": "DF", "name": "México" },
-                    "country": { "id": "MX", "name": "México" },
-                    "latitude": "00",
-                    "longitude": "00",
-                },
-                "status": "undefined",
-                "substatus": "undefined",
-                "tracking_number": "XXXX",
-                "tracking_method": "MMMM",
-                "comments": "",
-                "date_first_printed": "",
-                "receiver_id": "GLOBALCOMPRADOR",
-                "sender_id": "ZZZ",
-            }
-            response = True
-        else:
-            response = meli.get("/shipments/"+ str(ship_id),  {'access_token':meli.access_token})
-        if (response):
-            ship_json = ship_json or response.json()
-            #_logger.info( ship_json )
+        try:
+            bundle = self._meli_shipment_bundle(order, meli, config, company, cache=shipment_cache)
+            all_orders, associated_lines = self._meli_resolve_shipment_orders(order, bundle, company)
+        except ShipmentContractError as exc:
+            _logger.warning('Shipment %s pending: %s', ship_id, exc)
+            return {'error': str(exc), 'shipment_pending': True}
 
-            if "error" in ship_json:
-                _logger.error( ship_json["error"] )
-                _logger.error( ship_json["message"] )
+        normalized = bundle['normalized']
+        receiver = normalized['receiver']
+        items_json = bundle['items']
+        ship_fields = dict(bundle['values'])
+        ship_fields.update({
+            'name': 'MSO [%s] %s/%s' % (ship_id, ship_fields['status'], ship_fields.get('substatus') or ''),
+            'company_id': company.id,
+            'seller_id': config.mercadolibre_seller_user.id or False,
+            'order': order.id, 'order_id': str(order.order_id),
+            'pack_order': len(all_orders) > 1 or order.pack_order,
+            'orders': [(6, 0, [member.id for member in all_orders])],
+        })
+        all_orders_ids = [member.id for member in all_orders]
+        packed_order_ids = ','.join(member.order_id for member in all_orders)
+        full_orders = True
+        # S03 economic consumers run only with their inputs actually available.
+        business_ready = ((bundle['passive'] or shipment_actionable(normalized))
+                          and len(bundle['relations']['pack_ids']) <= 1)
+        collected = None
+        if bundle['costs'] is not None:
+            collected = self._meli_pack_receiver_cost(
+                meli, ship_id, bundle['costs'], seller_id=bundle['seller'], company=company, strict=True)
+            if collected is not None:
+                ship_fields['shipping_receiver_cost'] = collected
             else:
-                #_logger.info("Saving shipment fields")
-                rcosts = None
-                if meli.access_token=="PASIVA":
-                    rcosts = {
-                        "algo": True
-                    }
-                    rescosts = True
-                else:
-                    rescosts = meli.get("/shipments/"+ str(ship_id)+str('/costs'),  {'access_token':meli.access_token})
-                if rescosts:
-                    rcosts = rcosts or rescosts.json()
-                    ship_json['costs'] = rcosts
-                    recdiscounts = 'receiver' in rcosts and 'discounts' in rcosts['receiver'] and rcosts['receiver']['discounts']
-                    if recdiscounts:
-                        for discount in recdiscounts:
-                            if 'promoted_amount' in discount:
-                                ship_json['promoted_amount'] =  discount['promoted_amount'] or 0.0
-                    # Costo del envío a cargo del COMPRADOR (receiver.cost). En órdenes
-                    # pack/ME2 el flete no viene en payment.shipping_amount ni en
-                    # shipping_option.cost — sí acá, en /costs → receiver.cost.
-                    # Descontando lo que cubre el vendedor (receiver.cost_details): con envío
-                    # gratis subsidiado, receiver.cost viene lleno y el comprador pagó 0.
-                    # [#caso-K02/#caso-K21/#caso-K22] ...pero cost_details NO dice quien cobro: lo dice el pago MP
-                    # marketplace_shipment del envio (ver receiver_cost.py y _meli_pack_receiver_cost).
-                    _ship_seller = ship_json.get('sender_id') or (config.mercadolibre_seller_id
-                                    if config and 'mercadolibre_seller_id' in config._fields else None)
-                    ship_json['receiver_cost'] = self._meli_pack_receiver_cost(meli, ship_id, rcosts,
-                                                                               seller_id=_ship_seller)
+                ship_fields.pop('shipping_cost', None)
+                ship_fields.pop('shipping_list_cost', None)
+        business_ready = business_ready and (bundle['passive'] or collected is not None) and all(k in ship_fields for k in
+                                               ('shipping_cost', 'shipping_list_cost', 'receiver_id'))
+        shipments = shipment_obj.search([('shipping_id', '=', str(ship_id)),
+                                         ('company_id', '=', company.id)], limit=2)
+        if len(shipments) > 1:
+            return {'error': 'shipment_ambiguous', 'shipment_pending': True}
+        if shipments:
+            shipment = shipments
+            # Never move an existing shipment between seller accounts.
+            if shipment.sender_id and shipment.sender_id != bundle['seller']:
+                return {'error': 'shipment_seller_mismatch', 'shipment_pending': True}
+            if (shipment.sale_order and shipment.sale_order.meli_order_id
+                    and set(shipment.sale_order.meli_order_id.split(',')) != set(bundle['relations']['order_ids'])):
+                return {'error': 'shipment_sale_members_changed', 'shipment_pending': True}
+            previous_ids = set(shipment.orders.mapped('order_id'))
+            if previous_ids - set(bundle['relations']['order_ids']):
+                return {'error': 'shipment_relationships_incomplete', 'shipment_pending': True}
+            for key, value in list(ship_fields.items()):
+                if key.startswith('date_') and key != 'date_created' and shipment[key]:
+                    ship_fields[key] = min(shipment[key], value)
+            shipment.with_context(meli_shipment_operational=shipment_actionable(normalized)).write(ship_fields)
+        else:
+            shipment = shipment_obj.create(ship_fields)
 
-                seller_id = None
-                if config.mercadolibre_seller_user:
-                    seller_id = config.mercadolibre_seller_user.id
-                ship_fields = {
-                    "name": "MSO ["+str(ship_id)+"] "+str("")+str(ship_json["status"])+"/"+str(ship_json["substatus"])+str(""),
-                    'company_id': company.id,
-                    'seller_id': seller_id,
-                    "order": order.id,
-                    "shipping_id": ship_json["id"],
-                    "site_id": ship_json["site_id"],
-                    "order_id": ship_json["order_id"],
-                    "mode": ship_json["mode"],
-                    "shipping_mode": ship_json["shipping_option"]["name"],
-                    "date_created": ml_datetime(ship_json["date_created"]),
-                    "last_updated": ml_datetime(ship_json["last_updated"]),
-                    "order_cost": ship_json["order_cost"],
-                    "shipping_cost": ("cost" in ship_json["shipping_option"] and ship_json["shipping_option"]["cost"]) or 0.0,
-                    "shipping_list_cost": ("list_cost" in ship_json["shipping_option"] and ship_json["shipping_option"]["list_cost"]) or 0.0,
-                    "shipping_receiver_cost": ('receiver_cost' in ship_json and ship_json['receiver_cost']) or 0.0,
-                    "base_cost": ship_json["base_cost"],
-                    'promoted_amount': ('promoted_amount' in ship_json and ship_json['promoted_amount']) or 0.0,
-                    "status": ship_json["status"],
-                    "substatus": ship_json["substatus"],
-                    #"status_history": ship_json["status_history"],
-                    "tracking_number": ship_json["tracking_number"],
-                    "tracking_method": ship_json["tracking_method"],
-                    "comments": ship_json["comments"] or '',
-                    "date_first_printed": ml_datetime(ship_json["date_first_printed"]),
-                    "receiver_id": ship_json["receiver_id"],
-                    "sender_id": ship_json["sender_id"],
-                    "logistic_type": ("logistic_type" in ship_json and ship_json["logistic_type"]) or ""
+        if shipment and items_json:
+            #mercadolibre.shipment.item
+            #_logger.info("items_json: "+str(items_json))
+            for item in items_json:
+                shipment.update_item(item, seller_id=bundle['seller'])
+
+            # Generar preview JPG de la etiqueta PDF (solo si pdf2image está disponible)
+            if PDF2IMAGE_AVAILABLE:
+                try:
+                    if shipment.pdf_filename and not shipment.pdfimage_filename:
+                        data = base64.b64decode(shipment.pdf_file)
+                        images = convert_from_bytes(data, dpi=300, fmt='jpg')
+                        for image in images:
+                            image_filename = "/tmp/%s-page%d.jpg" % ("Shipment_" + shipment.shipping_id, images.index(image))
+                            image.save(image_filename, "JPEG")
+                            if images.index(image) == 0:
+                                imgdata = urlopen("file://" + image_filename).read()
+                                shipment.pdfimage_file = base64encode(imgdata)
+                                shipment.pdfimage_filename = "Shipment_" + shipment.shipping_id + ".jpg"
+                except Exception as e:
+                    _logger.debug("Error converting pdf to jpg: %s", str(e))
+                    pass
+
+        if shipment_actionable(normalized):
+            linked_sale = shipment.sale_order or order.sale_order
+            if linked_sale and linked_sale.company_id == company:
+                shipment._meli_sync_picking_tracking(linked_sale)
+                shipment._meli_sync_delivery_partner(linked_sale, receiver=receiver, config=config)
+
+        if not business_ready:
+            _logger.warning('Shipment %s: business synchronization pending incomplete logistics/costs', ship_id)
+            return {'error': 'shipment_business_inputs_incomplete', 'shipment_pending': True}
+
+        #associate order if it was non pack order created bir orders.py
+        if (ship_fields["pack_order"]==False):
+            sorder = self.env["sale.order"].search( [ ('meli_order_id','=',ship_fields["order_id"]), ('company_id', '=', company.id) ], limit=1 )
+            if sorder:
+                shipment.sale_order = sorder[0]
+                sorder.meli_shipment = shipment
+                #_logger.info("setting meli_shipping_amount:"+str(sorder)+" all_orders: " +str(all_orders))
+                if all_orders:
+                    sorder.meli_shipping_amount = all_orders and all_orders[0] and all_orders[0].payments_shipment_amount
+
+        #if its a pack order, create it, oif full_orders were fetched (we can force this now)
+        #_logger.info("full_orders:"+str(full_orders))
+        #_logger.info("all_orders:"+str(all_orders))
+        if (full_orders and ship_fields["pack_order"]):
+            plistid = None
+            if (config and config.mercadolibre_pricelist):
+                plistid = config.mercadolibre_pricelist
+            else:
+                error = { "error": "orders_update_order_json (shipment) > no pricelist defined. Check config pricelist config: " + str(config and config.name)+" pricelist: "+str(config and config.mercadolibre_pricelist) }
+                _logger.error(error)
+                #_logger.info( "orders_update_order_json > filter:" + str(error) )
+                return error
+
+
+            #buyer_ids = buyers_obj.search([  ('buyer_id','=',buyer_fields['buyer_id'] ) ] )
+            partner_invoice_meli_order_id = str(all_orders[0]['pack_id'] or all_orders[0]['id'])
+            # with_user(1): el cron corre como uid restringido por módulos de terceros
+            # (ej: exe_restriction_user_16) que filtran res.partner.search por user_id → no
+            # ve los partners de compradores MeLi (user_id NULL). SUPERUSER bypasea el override
+            # (mismo fix que en orders.py). El pack/FULL SO depende de encontrar este partner.
+            _rp_su = respartner_obj.with_user(1)
+            partner_id = _rp_su.search([  ('meli_buyer_id','=',ship_fields['receiver_id'] ) ]+company_only_domain, limit=1 )
+            if not partner_id:
+                partner_id = _rp_su.search([  ('meli_buyer_id','=',ship_fields['receiver_id'] ) ]+company_none_domain, limit=1 )
+
+            # [#caso-K17] contacto de facturacion del pack: por pack_id y, si no, por el DNI/CUIT del comprador
+            partner_invoice_id = self._meli_pack_invoice_partner( _rp_su, partner_invoice_meli_order_id,
+                ship_fields['receiver_id'], partner_id, company )
+
+            original_contact_partner_id = partner_id
+            partner_shipping_id = None
+            # [#caso-K03] si la entrega del pedido del pack se fijo a mano no se busca / actualiza el contacto
+            _meli_k03_pack_so = self.env["sale.order"].search([('meli_order_id', '=', packed_order_ids), ('company_id', '=', company.id)], order="id asc", limit=1)
+            if _meli_k03_pack_so:
+                partner_shipping_id = shipment._meli_sync_delivery_partner(
+                    _meli_k03_pack_so, receiver=receiver, config=config)
+            elif receiver and receiver.get("address_line") and config.mercadolibre_cron_get_orders_shipment_client:
+                partner_shipping_id = self.partner_delivery_id(
+                    partner_id=original_contact_partner_id, Receiver=receiver, config=config)
+
+
+            mercadolibre_contact_partner_id = ("mercadolibre_contact_partner" in config._fields and config.mercadolibre_contact_partner)
+            if (mercadolibre_contact_partner_id):
+                mercadolibre_contact_partner_id.meli_update_forbidden = True
+
+            mercadolibre_invoice_partner_id = ("mercadolibre_invoice_partner" in config._fields and config.mercadolibre_invoice_partner)
+            if (mercadolibre_invoice_partner_id):
+                mercadolibre_invoice_partner_id.meli_update_forbidden = True
+
+            mercadolibre_shipping_partner_id = ("mercadolibre_shipping_partner" in config._fields and config.mercadolibre_shipping_partner)
+            if (mercadolibre_shipping_partner_id):
+                mercadolibre_shipping_partner_id.meli_update_forbidden = True
+
+            partner_id =  mercadolibre_contact_partner_id or partner_id
+            partner_invoice_id = mercadolibre_invoice_partner_id or partner_invoice_id
+            partner_shipping_id = mercadolibre_shipping_partner_id or partner_shipping_id
+
+
+            if (partner_id.id):
+                oname = "pack_id" in all_orders[0] and all_orders[0]["pack_id"] and str(  "ML %s" % ( str(all_orders[0]["pack_id"]) ) )
+                oname = oname or str("ML %s" % ( str(all_orders[0]["order_id"]) ) )
+                #sorder_pack = self.env["sale.order"].search( [ '|',('meli_order_id','=',packed_order_ids), ('name','like', str(oname)) ], order="id asc", limit=1 )
+                sorder_pack = self.env["sale.order"].search( [ ('meli_order_id','=',packed_order_ids), ('company_id', '=', company.id) ], order="id asc", limit=1 )
+                if (sorder_pack and sorder_pack.meli_update_forbidden):
+                    meli_log_update_forbidden(_logger, sorder_pack, " (envio)")  # 26.309 (caso-K02): WARNING una vez
+                    return {'error': 'Forbidden to update sale order by meli_oerp', 'meli_update_forbidden': True}
+
+                sorder = sorder_pack
+                totales = {}
+                totales['total_amount'] = 0
+                totales['paid_amount'] = 0
+                totales['coupon_amount'] = 0
+                totales['financing_fee_amount'] = 0
+                totales['shipping_amount'] = 0
+
+                mercadolibre_use_payment_shipping_amount = True
+                if (config and "mercadolibre_use_payment_shipping_amount" in config._fields):
+                    mercadolibre_use_payment_shipping_amount = config.mercadolibre_use_payment_shipping_amount
+
+                for oi in all_orders:
+                    ord = oi
+                    totales['total_amount']+= ord["total_amount"]
+                    totales['paid_amount']+= ord["paid_amount"]
+                    totales['coupon_amount']+= ord["coupon_amount"]
+                    totales['financing_fee_amount']+= ord["financing_fee_amount"]
+                    if mercadolibre_use_payment_shipping_amount:
+                        totales['shipping_amount']+= ord.payments_shipment_amount
+                    else:
+                        totales['shipping_amount'] = shipment.shipping_cost
+
+                # 26.318 (#caso-K13 B): descuento del vendedor del PACK (suma de los miembros) y bruto
+                # para prorratearlo por ítem. Va también a la venta (meli_discount_seller_amount) para
+                # que el importe a facturar sepa que el descuento ya está en las líneas.
+                _pack_disc, _pack_gross = self.env['mercadolibre.orders']._meli_pack_seller_discount(all_orders)
+
+                #fix ML order_json... for pack_order "shipping_cost" added
+                if not mercadolibre_use_payment_shipping_amount and shipment.shipping_cost:
+                    totales['paid_amount']+= shipment.shipping_cost
+
+                # Fallback pack/ME2: el flete del COMPRADOR (receiver.cost) no viene
+                # en los pagos ni en shipping_option.cost — sumarlo una vez al total
+                # del pack para que la factura cierre con lo que pagó el comprador.
+                if not totales['shipping_amount'] and shipment.shipping_receiver_cost:
+                    totales['shipping_amount'] = shipment.shipping_receiver_cost
+                    totales['paid_amount'] += shipment.shipping_receiver_cost
+
+                order_json = {
+                    "id": all_orders[0]["order_id"],
+                    'status': all_orders[0]["status"],
+                    'status_detail': all_orders[0]["status_detail"] or '' ,
+                    'total_amount': totales["total_amount"],
+                    'paid_amount': totales["paid_amount"], #added shipment.shipping_cost,
+                    'coupon': { "amount": totales["coupon_amount"] },
+                    'financing_fee_amount': totales['financing_fee_amount'],
+                    'currency_id': all_orders[0]["currency_id"],
+                    "date_created": all_orders[0]["date_created"],
+                    "date_closed": all_orders[0]["date_closed"],
                 }
 
-                # Parse status_history
-                if "status_history" in ship_json and ship_json["status_history"]:
-                    import json
-                    sh = ship_json["status_history"]
-                    try:
-                        ship_fields["status_history_json"] = json.dumps(sh)
-                    except Exception:
-                        pass
-                    for sh_key, sh_field in [
-                        ("date_handling", "date_handling"),
-                        ("date_ready_to_ship", "date_ready_to_ship"),
-                        ("date_shipped", "date_shipped"),
-                        ("date_delivered", "date_delivered"),
-                        ("date_first_visit", "date_first_visit"),
-                        ("date_not_delivered", "date_not_delivered"),
-                        ("date_returned", "date_returned"),
-                        ("date_cancelled", "date_cancelled"),
-                    ]:
-                        if sh.get(sh_key):
-                            ship_fields[sh_field] = ml_datetime(sh[sh_key])
+                meli_order_fields = self.env['mercadolibre.orders'].prepare_sale_order_vals( order_json=order_json, meli=meli, config=config, sale_order=sorder_pack, shipment=shipment )
+                #meli_order_fields.update({
+                #    'partner_id': partner_id.id,
+                #    'pricelist_id': plistid.id,
+                #})
+                meli_order_fields.update({
+                    #TODO: "add parameter for pack_id":
+                    #'name': "ML %i" % ( all_orders[0]["pack_id"] ),
+                    #'name': "ML %s" % ( str(all_orders[0]["order_id"]) ),
+                    'pricelist_id': plistid and plistid.id,
+                    #'meli_order_id': '%i' % (order_json["id"]),
+                    'meli_order_id': packed_order_ids,
+                    'meli_orders': [(6, 0, all_orders_ids)],
+                    'meli_shipping_id': shipment.shipping_id,
+                    'meli_shipping': shipment,
+                    'meli_shipment': shipment.id,
+                    #'meli_status': all_orders[0]["status"],
+                    #'meli_status_detail': all_orders[0]["status_detail"] or '' ,
+                    #'meli_total_amount': shipment.order_cost,
+                    'meli_shipping_amount': totales["shipping_amount"],
+                    'meli_shipping_cost': shipment.shipping_cost,
+                    'meli_shipping_list_cost': shipment.shipping_list_cost,
+                    #'meli_paid_amount': shipment.order_cost,
+                    'meli_fee_amount': 0.0,
+                    #'meli_currency_id': all_orders[0]["currency_id"],
+                    'meli_date_created': ml_datetime(all_orders[0]["date_created"]) or all_orders[0]["date_created"],
+                    'meli_date_closed': ml_datetime(all_orders[0]["date_closed"]) or all_orders[0]["date_created"],
+                })
+                if 'meli_discount_seller_amount' in self.env['sale.order']._fields:
+                    meli_order_fields['meli_discount_seller_amount'] = _pack_disc
+                #TODO: agregar un campo para diferencia cada delivery res partner al shipment y orden asociado, crear un binding usando values diferentes... y listo
+                #_logger.info("ship_json[receiver_address]:"+str(ship_json["receiver_address"]) )
+                if ('account.payment.term' in self.env):
+                    inmediate_or_not = ('mercadolibre_payment_term' in config._fields and config.mercadolibre_payment_term) or ('mercadolibre_payment_term' in company._fields and company.mercadolibre_payment_term) or None
+                    if inmediate_or_not:
+                        meli_order_fields["payment_term_id"] = inmediate_or_not.id
 
-                # Parse shipping_option estimated delivery (fallback when no lead_time)
-                shipping_option = ship_json.get("shipping_option") or {}
-                if shipping_option:
-                    so_edt = shipping_option.get("estimated_delivery_time") or {}
-                    if so_edt and so_edt.get("date") and not ship_fields.get("estimated_delivery_date"):
-                        ship_fields["estimated_delivery_date"] = ml_datetime(so_edt["date"])
-                    if so_edt and so_edt.get("pay_before"):
-                        ship_fields["estimated_pay_before"] = ml_datetime(so_edt["pay_before"])
-                    so_edl = shipping_option.get("estimated_delivery_limit") or {}
-                    if so_edl and so_edl.get("date") and not ship_fields.get("estimated_delivery_limit"):
-                        ship_fields["estimated_delivery_limit"] = ml_datetime(so_edl["date"])
-                    so_edf = shipping_option.get("estimated_delivery_final") or {}
-                    if so_edf and so_edf.get("date") and not ship_fields.get("estimated_delivery_final"):
-                        ship_fields["estimated_delivery_final"] = ml_datetime(so_edf["date"])
-                    so_buf = shipping_option.get("buffering") or {}
-                    if so_buf.get("date"):
-                        ship_fields["estimated_buffering_date"] = ml_datetime(so_buf["date"])
-                    so_esl = shipping_option.get("estimated_schedule_limit") or {}
-                    if so_esl.get("date"):
-                        ship_fields["estimated_schedule_limit"] = ml_datetime(so_esl["date"])
-                    so_pprom = shipping_option.get("pickup_promise") or {}
-                    if so_pprom.get("from"):
-                        ship_fields["pickup_promise_from"] = ml_datetime(so_pprom["from"])
-                    if so_pprom.get("to"):
-                        ship_fields["pickup_promise_to"] = ml_datetime(so_pprom["to"])
-                    so_dpd = shipping_option.get("desired_promised_delivery") or {}
-                    if so_dpd.get("from"):
-                        ship_fields["desired_promised_delivery"] = ml_datetime(so_dpd["from"])
 
-                # Parse lead_time data (delivery estimates, shipping method, etc.)
-                lead_time = ship_json.get("lead_time") or {}
-                if lead_time:
-                    sm = lead_time.get("shipping_method") or {}
-                    ship_fields.update({
-                        "shipping_method_id": sm.get("id", ""),
-                        "shipping_method_type": sm.get("type", ""),
-                        "shipping_method_name": sm.get("name", ""),
-                        "shipping_method_deliver_to": sm.get("deliver_to", ""),
-                        "service_id": lead_time.get("service_id", ""),
-                        "cost_type": lead_time.get("cost_type", ""),
-                    })
+                if partner_id:
+                    partner_already_set = (sorder and sorder.partner_id and sorder.partner_id.id == partner_id.id)
+                    if not partner_already_set:
+                        meli_order_fields.update({'partner_id': (partner_id and partner_id.id)})
 
-                    edt = lead_time.get("estimated_delivery_time") or {}
-                    if edt:
-                        ship_fields.update({
-                            "estimated_delivery_type": edt.get("type", ""),
-                            "estimated_delivery_date": ml_datetime(edt.get("date")),
-                            "estimated_delivery_shipping": edt.get("shipping", 0),
-                            "estimated_delivery_handling": edt.get("handling", 0),
-                            "estimated_delivery_unit": edt.get("unit", ""),
-                        })
-                        offset = edt.get("offset") or {}
-                        if offset.get("date"):
-                            ship_fields["estimated_delivery_offset_date"] = ml_datetime(offset["date"])
+                # [#caso-K03 cliente A] factura / entrega: al crear o si estan vacias; despues solo si nadie las cambio a mano
+                sorder = sorder_pack
+                self.env["sale.order"].browse(sorder_pack[:1].ids)._meli_merge_ml_addresses(
+                    meli_order_fields, invoice_partner=partner_invoice_id or None,
+                    shipping_partner=partner_shipping_id or None)
 
-                    ehl = lead_time.get("estimated_handling_limit") or {}
-                    if ehl.get("date"):
-                        ship_fields["estimated_handling_limit"] = ml_datetime(ehl["date"])
+                if ("pack_id" in all_orders[0] and all_orders[0]["pack_id"]):
+                    meli_order_fields['name'] = "ML %s" % ( str(all_orders[0]["pack_id"]) )
+                    #meli_order_fields['pack_id'] = all_orders[0]["pack_id"]
 
-                    ede = lead_time.get("estimated_delivery_extended") or {}
-                    if ede.get("date"):
-                        ship_fields["estimated_delivery_extended"] = ml_datetime(ede["date"])
+                if (not sorder_pack and config.mercadolibre_seller_user):
+                    meli_order_fields["user_id"] = config.mercadolibre_seller_user.id
+                if (not sorder_pack and config.mercadolibre_seller_team):
+                    meli_order_fields["team_id"] = config.mercadolibre_seller_team.id
 
-                    edl = lead_time.get("estimated_delivery_limit") or {}
-                    if edl.get("date"):
-                        ship_fields["estimated_delivery_limit"] = ml_datetime(edl["date"])
+                if (len(sorder_pack)):
+                    sorder_pack = sorder_pack[0]
+                    #_logger.info("Update sale.order pack")
+                    #_logger.info(meli_order_fields)
+                    is_locked = (sorder_pack and sorder_pack.state in ["done"]) or ("locked" in sorder_pack._fields and sorder_pack.locked)
+                    if (sorder_pack.state in ['sale','done']) or is_locked:
+                        del meli_order_fields["pricelist_id"]
+                    elif meli_order_fields.get("pricelist_id") == sorder_pack.pricelist_id.id:
+                        # [#462 OLPA] misma lista: no reescribir (recompute de lineas, ver orders.py)
+                        del meli_order_fields["pricelist_id"]
 
-                    edf = lead_time.get("estimated_delivery_final") or {}
-                    if edf.get("date"):
-                        ship_fields["estimated_delivery_final"] = ml_datetime(edf["date"])
-
-                    delays = lead_time.get("delay") or []
-                    if delays:
-                        ship_fields["delay"] = ",".join(str(d) for d in delays)
-
-                # Fecha límite de despacho (un caso, 5-oct-2026): ML dejó de mandar
-                # estimated_handling_limit en /shipments/{id} (ni lead_time ni
-                # shipping_option). La fecha que el vendedor ve en ML sale de
-                # GET /shipments/{id}/sla -> expected_date. Sólo para envíos todavía
-                # por despachar, con timeout corto, y cualquier falla deja el campo
-                # como estaba: nunca rompe el fetch.
-                if (not ship_fields.get("estimated_handling_limit")
-                        and meli.access_token != "PASIVA"
-                        and ship_json.get("status") in ("pending", "handling", "ready_to_ship")):
-                    try:
-                        ressla = meli.get("/shipments/" + str(ship_id) + "/sla",
-                                          {'access_token': meli.access_token, 'timeout': 5})
-                        sla_json = ressla and ressla.json()
-                        sla_date = isinstance(sla_json, dict) and sla_json.get("expected_date")
-                        sla_ehl = sla_date and ml_datetime(sla_date)
-                        if sla_ehl:
-                            ship_fields["estimated_handling_limit"] = sla_ehl
+                    #sorder_pack.meli_fix_team( meli=meli, config=config )
+                    if (sorder_pack.state in ['draft']):
+                        _logger.info("Pack Sale Order writing")
+                        sorder_pack.write(meli_order_fields)
+                    #sorder_pack.meli_fix_team( meli=meli, config=config )
+                else:
+                    # Sanitize vals for compatibility with auditlog (copy.deepcopy)
+                    safe_fields = {}
+                    for k, v in meli_order_fields.items():
+                        if hasattr(v, '_ids'):
+                            safe_fields[k] = v.id if len(v) == 1 else v.ids
                         else:
-                            _logger.info("Shipment %s: /sla sin expected_date: %s", ship_id, str(sla_json)[:200])
-                    except Exception as e:
-                        _logger.warning("Shipment %s: /sla error: %s", ship_id, e)
+                            safe_fields[k] = v
+                    sorder_pack = self.env["sale.order"].create(safe_fields)
+                    #_logger.info("Create sale.order pack: ALL PASS OK")
+                    if sorder_pack:
+                        sorder_pack.meli_fix_team( meli=meli, config=config )
+                        meli_message_post(order, "Sale order created (pack)!", config=config)
 
-                if "receiver_address" in ship_json and ship_json["receiver_address"]:
-                    ship_fields.update({
-                        "receiver_address_id": ship_json["receiver_address"]["id"],
-                        "receiver_address_phone": ship_json["receiver_address"]["receiver_phone"],
-                        "receiver_address_name": ship_json["receiver_address"]["receiver_name"],
-                        "receiver_address_line": ship_json["receiver_address"]["address_line"],
-                        "receiver_address_comment": ship_json["receiver_address"]["comment"],
-                        "receiver_street_name": ship_json["receiver_address"]["street_name"],
-                        "receiver_street_number": ship_json["receiver_address"]["street_number"],
-                        "receiver_city": ship_json["receiver_address"]["city"]["name"],
-                        "receiver_city_code": ship_json["receiver_address"]["city"]["id"],
-                        "receiver_state": ship_json["receiver_address"]["state"]["name"],
-                        "receiver_state_code": ship_json["receiver_address"]["state"]["id"],
-                        "receiver_country": ship_json["receiver_address"]["country"]["name"],
-                        "receiver_country_code": ship_json["receiver_address"]["country"]["id"],
-                        "receiver_latitude": ship_json["receiver_address"]["latitude"],
-                        "receiver_longitude": ship_json["receiver_address"]["longitude"],
-                        "receiver_zip_code": (("zip_code" in ship_json["receiver_address"]) and ship_json["receiver_address"]["zip_code"]) or False,
-                        # Barrio / municipio del receiver (pueden venir como dict {id,name} o ausentes)
-                        "receiver_neighborhood": ((ship_json["receiver_address"].get("neighborhood") or {}).get("name")) or False,
-                        "receiver_municipality": ((ship_json["receiver_address"].get("municipality") or {}).get("name")) or False
-                    })
-                    receiver_phone = ("receiver_phone" in ship_json["receiver_address"] and ship_json["receiver_address"]["receiver_phone"] and not "XXXX" in ship_json["receiver_address"]["receiver_phone"] and ship_json["receiver_address"]["receiver_phone"])
-                    if receiver_phone:
-                        ship_fields.update({"receiver_address_phone": receiver_phone })
+                if (sorder_pack.id):
+                    shipment.sale_order = sorder_pack
+                    sorder_pack.meli_shipment = shipment
 
-                if "sender_address" in ship_json and ship_json["sender_address"]:
-                    ship_fields.update({
-                        "sender_address_id": ship_json["sender_address"]["id"],
-                        "sender_address_line": ship_json["sender_address"]["address_line"],
-                        "sender_address_comment": ship_json["sender_address"]["comment"],
-                        "sender_street_name": ship_json["sender_address"]["street_name"],
-                        "sender_street_number": ship_json["sender_address"]["street_number"],
-                        "sender_city": ship_json["sender_address"]["city"]["name"],
-                        "sender_state": ship_json["sender_address"]["state"]["name"],
-                        "sender_country": ship_json["sender_address"]["country"]["name"],
-                        "sender_latitude": ship_json["sender_address"]["latitude"],
-                        "sender_longitude": ship_json["sender_address"]["longitude"],
-                    });
+                    order.sale_order = sorder_pack
+                    order.shipping_cost = shipment.shipping_cost
+                    #order.shipping_seller_cost = shipment.shipping_seller_cost
 
-                items_json = []
+                    order.shipping_list_cost = shipment.shipping_list_cost
 
-                if meli.access_token=="PASIVA":
-                    response2 = True
-                    oitems = order
-                    #buscar las ordenes asociadas al pack_id
-                    if order.pack_id:
-                        oitems = self.env["mercadolibre.orders"].search([("pack_id","=",order.pack_id)])
+                    #creating and updating all items related to ml.orders
+                    sorder_pack.meli_fee_amount = 0.0
 
-                    for oitem in oitems:
-                        itemjson = {
-                            "order_id": oitem.order_id,
-                            "id": oitem.id,
-                            "item_id": oitem.order_items and oitem.order_items[0].order_item_id,
-                            "description": oitem.order_items and oitem.order_items[0].posting_id.name,
-                            "variation_id": oitem.order_items and oitem.order_items[0].seller_sku,
+                    fee_orders = set()
+                    for mOrder, order_line, association in associated_lines:
+                        #Each Order one product with one price and one quantity
+                        mOrder.sale_order = sorder_pack
+                        product_related_obj = mOrder.order_items and (order_line.product_id or order_line.posting_id.product_id)
+                        if not (product_related_obj):
+                            #error = { 'error': 'No product related to meli_id '+str(Item['item']['id']), 'item': str(Item['item']) }
+                            _logger.error("Error adding order line: product not found in database: " + str(mOrder.order_items and order_line["order_item_title"]) )
+                            #mOrder and mOrder.message_post(body=str(error["error"])+"\n"+str(error["item"]),message_type=order_message_type)
+                            continue;
+                        unit_price = mOrder.order_items and order_line["unit_price"]
+
+                        tax_field = SaleOrderLineTaxField( self )
+                        uom_field = SaleOrderLineUomField( self )
+                        saleorderline_item_fields = {
+                            'company_id': company.id,
+                            'order_id': shipment.sale_order.id,
+                            'meli_order_item_id': order_line["order_item_id"],
+                            'meli_order_item_iva': order_line["order_item_iva"],
+                            'meli_order_item_variation_id': order_line["order_item_variation_id"],
+                            'product_id': product_related_obj.id,
+                            'product_uom_qty': association['requested_quantity'],
+                            'name': product_related_obj.display_name or order_line["order_item_title"],
                         }
-                        items_json.append(itemjson)
-                else:
-                    response2 = meli.get("/shipments/"+ str(ship_id)+"/items",  {'access_token':meli.access_token})
+                        saleorderline_item_fields[uom_field] = product_related_obj.uom_id.id
 
-                all_orders = []
-                all_orders_ids = []
+                        if (mOrder.fee_amount and mOrder.id not in fee_orders):
+                            sorder_pack.meli_fee_amount = sorder_pack.meli_fee_amount + mOrder.fee_amount
+                            fee_orders.add(mOrder.id)
 
-                if (response2):
-                    items_json = items_json or response2.json()
-                    if "error" in items_json:
-                        _logger.error( items_json["error"] )
-                        _logger.error( items_json["message"] )
-                    else:
-                        if (len(items_json)>1 or ( len(items_json)==1 and order.pack_order==True ) ):
-                            #_logger.info("Es carrito")
-                            ship_fields["pack_order"] = True
-                        else:
-                            ship_fields["pack_order"] = False
+                        # 26.318 (#caso-K13 B): el descuento del PACK prorrateado por el bruto de ESTE ítem
+                        # (antes: el de la orden que disparó el sync, entero, en cada línea).
+                        saleorderline_item_fields.update( mOrder._set_product_unit_price( product_related_obj, order_line, config=config,
+                                                                                           items_total=_pack_gross or None, seller_discount=_pack_disc ) )
 
-                        full_orders = False
-                        
-                        coma = ""
-                        packed_order_ids =""
-                        items_json_sorted = sorted(items_json, key=lambda x: x["order_id"], reverse=False)
-                        #_logger.info("items_json_sorted:"+str(items_json_sorted))
-                        for item in items_json_sorted:
-                            #check mercadolibre_orders for full pack
-                            if "order_id" in item:
-                                #search order, if not present search orders...
-                                #search by meli_order_id in mercadolibre.orders
-                                #_logger.info(item)
-                                item_order = orders_obj.search( [("order_id",'=',item["order_id"])], limit=1 )
-                                if len(item_order):
-                                    all_orders.append(item_order)
-                                    all_orders_ids.append(item_order.id)
-                                    packed_order_ids+= coma + item["order_id"]
-                                    coma = ","
-                        full_orders = ( len(items_json) == len(all_orders) )
-                        for ordi in all_orders:
-                            if (ordi.order_id==ordi.name):
-                                full_orders = False
-                                break;
+                        shipment_item = shipment.update_item(association, seller_id=bundle['seller'])
+                        saleorderline_item_ids = shipment._meli_shipment_sale_line(
+                            sorder_pack, shipment_item, association, items_json)
 
-                        #_logger.info(items_json)
-                        #_logger.info("full_orders:"+str(full_orders))
-                        if (full_orders):
-                            #We can create order with all items now
-                            ship_fields["orders"] = [(6, 0, all_orders_ids)]
+                        _adopted_line = False
+                        if not saleorderline_item_ids and sum(1 for r in items_json if
+                                (r['item_id'], r['variation_id']) == (association['item_id'], association['variation_id'])) == 1:
+                            # 26.250 (#caso-K13 bug 6): adoptar la linea del mismo producto sin vinculo ML
+                            # (la deja el usuario al cancelar y reconfirmar el carrito) en vez de crear otra.
+                            saleorderline_item_ids = order._meli_adopt_unlinked_sale_line(sorder_pack, saleorderline_item_fields)
+                            _adopted_line = bool(saleorderline_item_ids)
+                        if not saleorderline_item_ids:
+                            # 26.229: nunca agregar lineas a una venta de pack ya confirmada/bloqueada.
+                            if (sorder_pack.state in ('sale', 'done')) or ("locked" in sorder_pack._fields and sorder_pack.locked):
+                                _logger.warning("MELI: pack %s confirmado (state=%s): NO se agrega la linea del item %s desde la sincronizacion", sorder_pack.name, sorder_pack.state, saleorderline_item_fields['meli_order_item_id'])
+                                order._meli_note_line_not_added(sorder_pack, saleorderline_item_fields, config=config)
+                            elif sorder_pack.amount_total<(sorder_pack.meli_paid_amount-(sorder_pack.meli_discount_seller_amount or sorder_pack.meli_coupon_amount)):
+                                #_logger.info("Sale Order Pack Create line")
+                                saleorderline_item_ids = saleorderline_obj.create( ( saleorderline_item_fields ))
 
-                #shipment = shipment_obj.search([('shipping_id','=', ship_id)],limit=1)
-                query = """SELECT id
-                FROM   mercadolibre_shipment
-                WHERE
-                shipping_id = %s
-                """
-                cr = MeliCr( self )
-                respquery = cr.execute(query, (str(ship_id),))
-                results = cr.fetchall()
-                shipment_ids = results
-                shipment = False
-                #_logger.info("shipment_ids:"+str(shipment_ids)+" ship_id:"+str(ship_id))
-                if (not shipment_ids):
-                #if ( or len(shipment)==0):
-                    #_logger.info("Importing shipment: " + str(ship_id))
-                    #_logger.info(str(ship_fields))
-                    shipment = shipment_obj.create((ship_fields))
-                    if (shipment):
-                        #_logger.info("Created shipment ok!")
-                        pass;
-                else:
-                    #_logger.info("Updating shipment: " + str(ship_id))
-                    shipment = shipment_obj.sudo().browse(shipment_ids and shipment_ids[0])
-                    if (shipment):
-                        shipment.write((ship_fields))
 
-                if shipment and items_json:
-                    #mercadolibre.shipment.item
-                    #_logger.info("items_json: "+str(items_json))
-                    for item in items_json:
-                        shipment.update_item(item)
+                        if not saleorderline_item_ids:
+                            raise ShipmentContractError('sale.lines', 'missing_or_locked_line')
+                        if saleorderline_item_ids:
+                            binding = json.loads(shipment_item.data)
+                            binding['sale_line_id'] = saleorderline_item_ids.id
+                            shipment_item.write({'data': json.dumps(binding, ensure_ascii=False, sort_keys=True)})
 
-                    # Generar preview JPG de la etiqueta PDF (solo si pdf2image está disponible)
-                    if PDF2IMAGE_AVAILABLE:
-                        try:
-                            if shipment.pdf_filename and not shipment.pdfimage_filename:
-                                data = base64.b64decode(shipment.pdf_file)
-                                images = convert_from_bytes(data, dpi=300, fmt='jpg')
-                                for image in images:
-                                    image_filename = "/tmp/%s-page%d.jpg" % ("Shipment_" + shipment.shipping_id, images.index(image))
-                                    image.save(image_filename, "JPEG")
-                                    if images.index(image) == 0:
-                                        imgdata = urlopen("file://" + image_filename).read()
-                                        shipment.pdfimage_file = base64encode(imgdata)
-                                        shipment.pdfimage_filename = "Shipment_" + shipment.shipping_id + ".jpg"
-                        except Exception as e:
-                            _logger.debug("Error converting pdf to jpg: %s", str(e))
+                        if saleorderline_item_ids and _adopted_line and ((sorder_pack.state in ('sale', 'done')) or ("locked" in sorder_pack._fields and sorder_pack.locked)):
+                            # 26.250: linea adoptada en un pack confirmado: solo se vincula, no se tocan impuestos.
                             pass
-
-                #associate order if it was non pack order created bir orders.py
-                if (ship_fields["pack_order"]==False):
-                    sorder = self.env["sale.order"].search( [ ('meli_order_id','=',ship_fields["order_id"]) ], limit=1 )
-                    if sorder:
-                        shipment.sale_order = sorder[0]
-                        sorder.meli_shipment = shipment
-                        #_logger.info("setting meli_shipping_amount:"+str(sorder)+" all_orders: " +str(all_orders))
-                        if all_orders:
-                            sorder.meli_shipping_amount = all_orders and all_orders[0] and all_orders[0].payments_shipment_amount
-
-                #if its a pack order, create it, oif full_orders were fetched (we can force this now)
-                #_logger.info("full_orders:"+str(full_orders))
-                #_logger.info("all_orders:"+str(all_orders))
-                if (full_orders and ship_fields["pack_order"]):
-                    plistid = None
-                    if (config and config.mercadolibre_pricelist):
-                        plistid = config.mercadolibre_pricelist
-                    else:
-                        error = { "error": "orders_update_order_json (shipment) > no pricelist defined. Check config pricelist config: " + str(config and config.name)+" pricelist: "+str(config and config.mercadolibre_pricelist) }
-                        _logger.error(error)
-                        #_logger.info( "orders_update_order_json > filter:" + str(error) )
-                        return error
-
-
-                    #buyer_ids = buyers_obj.search([  ('buyer_id','=',buyer_fields['buyer_id'] ) ] )
-                    partner_invoice_meli_order_id = str(all_orders[0]['pack_id'] or all_orders[0]['id'])
-                    # with_user(1): el cron corre como uid restringido por módulos de terceros
-                    # (ej: exe_restriction_user_16) que filtran res.partner.search por user_id → no
-                    # ve los partners de compradores MeLi (user_id NULL). SUPERUSER bypasea el override
-                    # (mismo fix que en orders.py). El pack/FULL SO depende de encontrar este partner.
-                    _rp_su = respartner_obj.with_user(1)
-                    partner_id = _rp_su.search([  ('meli_buyer_id','=',ship_fields['receiver_id'] ) ]+company_only_domain, limit=1 )
-                    if not partner_id:
-                        partner_id = _rp_su.search([  ('meli_buyer_id','=',ship_fields['receiver_id'] ) ]+company_none_domain, limit=1 )
-
-                    # [#caso-K17] contacto de facturacion del pack: por pack_id y, si no, por el DNI/CUIT del comprador
-                    partner_invoice_id = self._meli_pack_invoice_partner( _rp_su, partner_invoice_meli_order_id,
-                        ship_fields['receiver_id'], partner_id, company )
-
-                    original_contact_partner_id = partner_id
-                    partner_shipping_id = None
-                    # [#caso-K03] si la entrega del pedido del pack se fijo a mano no se busca / actualiza el contacto
-                    _meli_k03_pack_so = self.env["sale.order"].search([('meli_order_id', '=', packed_order_ids)], order="id asc", limit=1)
-                    if "receiver_address" in ship_json and not (_meli_k03_pack_so and _meli_k03_pack_so._meli_address_locked('partner_shipping_id')):
-                        if config.mercadolibre_cron_get_orders_shipment_client:
-                            partner_shipping_id = self.partner_delivery_id( partner_id=original_contact_partner_id, Receiver=ship_json["receiver_address"], config=config )
-
-
-                    mercadolibre_contact_partner_id = ("mercadolibre_contact_partner" in config._fields and config.mercadolibre_contact_partner)
-                    if (mercadolibre_contact_partner_id):
-                        mercadolibre_contact_partner_id.meli_update_forbidden = True
-
-                    mercadolibre_invoice_partner_id = ("mercadolibre_invoice_partner" in config._fields and config.mercadolibre_invoice_partner)
-                    if (mercadolibre_invoice_partner_id):
-                        mercadolibre_invoice_partner_id.meli_update_forbidden = True
-
-                    mercadolibre_shipping_partner_id = ("mercadolibre_shipping_partner" in config._fields and config.mercadolibre_shipping_partner)
-                    if (mercadolibre_shipping_partner_id):
-                        mercadolibre_shipping_partner_id.meli_update_forbidden = True
-
-                    partner_id =  mercadolibre_contact_partner_id or partner_id
-                    partner_invoice_id = mercadolibre_invoice_partner_id or partner_invoice_id
-                    partner_shipping_id = mercadolibre_shipping_partner_id or partner_shipping_id
-
-
-                    if (partner_id.id):
-                        oname = "pack_id" in all_orders[0] and all_orders[0]["pack_id"] and str(  "ML %s" % ( str(all_orders[0]["pack_id"]) ) )
-                        oname = oname or str("ML %s" % ( str(all_orders[0]["order_id"]) ) )
-                        #sorder_pack = self.env["sale.order"].search( [ '|',('meli_order_id','=',packed_order_ids), ('name','like', str(oname)) ], order="id asc", limit=1 )
-                        sorder_pack = self.env["sale.order"].search( [ ('meli_order_id','=',packed_order_ids) ], order="id asc", limit=1 )
-                        if (sorder_pack and sorder_pack.meli_update_forbidden):
-                            meli_log_update_forbidden(_logger, sorder_pack, " (envio)")  # 26.309 (caso-K02): WARNING una vez
-                            return {'error': 'Forbidden to update sale order by meli_oerp', 'meli_update_forbidden': True}
-
-                        sorder = sorder_pack
-                        totales = {}
-                        totales['total_amount'] = 0
-                        totales['paid_amount'] = 0
-                        totales['coupon_amount'] = 0
-                        totales['financing_fee_amount'] = 0
-                        totales['shipping_amount'] = 0
-
-                        mercadolibre_use_payment_shipping_amount = True
-                        if (config and "mercadolibre_use_payment_shipping_amount" in config._fields):
-                            mercadolibre_use_payment_shipping_amount = config.mercadolibre_use_payment_shipping_amount
-                        
-                        for oi in all_orders:
-                            ord = oi
-                            totales['total_amount']+= ord["total_amount"]
-                            totales['paid_amount']+= ord["paid_amount"]
-                            totales['coupon_amount']+= ord["coupon_amount"]
-                            totales['financing_fee_amount']+= ord["financing_fee_amount"]
-                            if mercadolibre_use_payment_shipping_amount:
-                                totales['shipping_amount']+= ord.payments_shipment_amount
+                        elif saleorderline_item_ids:
+                            #_logger.info(saleorderline_item_ids:"+str(saleorderline_item_ids))
+                            #_logger.info(product_related_obj taxes_id:"+str(product_related_obj.taxes_id))
+                            #_logger.info(product_related_obj taxes_id:"+str(product_related_obj.taxes_id and product_related_obj.taxes_id.company_id))
+                            #_logger.info(saleorderline_item_ids tax:"+str(saleorderline_item_ids[tax_field]))
+                            #_logger.info(saleorderline_item_ids tax company_id:"+str(saleorderline_item_ids[tax_field].company_id))
+                            # [26.326] pack: la compania es la de sorder_pack (sorder esta vacio si el pack es nuevo)
+                            # — ver sale.order.line._meli_sync_line_taxes
+                            saleorderline_item_ids._meli_sync_line_taxes( product_related_obj, sorder_pack, tax_field )
+                            is_locked = ((sorder_pack and sorder_pack.state in ["done","sale"])
+                                        or ("locked" in sorder_pack._fields and sorder_pack.locked))
+                            if (is_locked):
+                                #_logger.warning("Orden bloqueada no se puede actualizar linea de la orden")
+                                pass;
                             else:
-                                totales['shipping_amount'] = shipment.shipping_cost
+                                #_logger.info("sale order line to write")
+                                # [#caso-K15, 26.316] solo lo que cambio + precio de ML restituido si lo pisan
+                                saleorderline_item_ids._meli_write_ml_line( saleorderline_item_fields, config=config )
+            else:
+                #_logger.info("partner receiver id not founded:"+str(ship_fields['receiver_id']))
+                pass;
 
-                        # 26.318 (#caso-K13 B): descuento del vendedor del PACK (suma de los miembros) y bruto
-                        # para prorratearlo por ítem. Va también a la venta (meli_discount_seller_amount) para
-                        # que el importe a facturar sepa que el descuento ya está en las líneas.
-                        _pack_disc, _pack_gross = self.env['mercadolibre.orders']._meli_pack_seller_discount(all_orders)
-
-                        #fix ML order_json... for pack_order "shipping_cost" added
-                        if not mercadolibre_use_payment_shipping_amount and shipment.shipping_cost:
-                            totales['paid_amount']+= shipment.shipping_cost
-
-                        # Fallback pack/ME2: el flete del COMPRADOR (receiver.cost) no viene
-                        # en los pagos ni en shipping_option.cost — sumarlo una vez al total
-                        # del pack para que la factura cierre con lo que pagó el comprador.
-                        if not totales['shipping_amount'] and shipment.shipping_receiver_cost:
-                            totales['shipping_amount'] = shipment.shipping_receiver_cost
-                            totales['paid_amount'] += shipment.shipping_receiver_cost
-
-                        order_json = {
-                            "id": all_orders[0]["order_id"],
-                            'status': all_orders[0]["status"],
-                            'status_detail': all_orders[0]["status_detail"] or '' ,
-                            'total_amount': totales["total_amount"],
-                            'paid_amount': totales["paid_amount"], #added shipment.shipping_cost,
-                            'coupon': { "amount": totales["coupon_amount"] },
-                            'financing_fee_amount': totales['financing_fee_amount'],
-                            'currency_id': all_orders[0]["currency_id"],
-                            "date_created": all_orders[0]["date_created"],
-                            "date_closed": all_orders[0]["date_closed"],
-                        }
-
-                        meli_order_fields = self.env['mercadolibre.orders'].prepare_sale_order_vals( order_json=order_json, meli=meli, config=config, sale_order=sorder_pack, shipment=shipment )
-                        #meli_order_fields.update({
-                        #    'partner_id': partner_id.id,
-                        #    'pricelist_id': plistid.id,
-                        #})
-                        meli_order_fields.update({
-                            #TODO: "add parameter for pack_id":
-                            #'name': "ML %i" % ( all_orders[0]["pack_id"] ),
-                            #'name': "ML %s" % ( str(all_orders[0]["order_id"]) ),
-                            'pricelist_id': plistid and plistid.id,
-                            #'meli_order_id': '%i' % (order_json["id"]),
-                            'meli_order_id': packed_order_ids,
-                            'meli_orders': [(6, 0, all_orders_ids)],
-                            'meli_shipping_id': shipment.shipping_id,
-                            'meli_shipping': shipment,
-                            'meli_shipment': shipment.id,
-                            #'meli_status': all_orders[0]["status"],
-                            #'meli_status_detail': all_orders[0]["status_detail"] or '' ,
-                            #'meli_total_amount': shipment.order_cost,
-                            'meli_shipping_amount': totales["shipping_amount"],
-                            'meli_shipping_cost': shipment.shipping_cost,
-                            'meli_shipping_list_cost': shipment.shipping_list_cost,
-                            #'meli_paid_amount': shipment.order_cost,
-                            'meli_fee_amount': 0.0,
-                            #'meli_currency_id': all_orders[0]["currency_id"],
-                            'meli_date_created': ml_datetime(all_orders[0]["date_created"]) or all_orders[0]["date_created"],
-                            'meli_date_closed': ml_datetime(all_orders[0]["date_closed"]) or all_orders[0]["date_created"],
-                        })
-                        if 'meli_discount_seller_amount' in self.env['sale.order']._fields:
-                            meli_order_fields['meli_discount_seller_amount'] = _pack_disc
-                        #TODO: agregar un campo para diferencia cada delivery res partner al shipment y orden asociado, crear un binding usando values diferentes... y listo
-                        #_logger.info("ship_json[receiver_address]:"+str(ship_json["receiver_address"]) )
-                        if ('account.payment.term' in self.env):
-                            inmediate_or_not = ('mercadolibre_payment_term' in config._fields and config.mercadolibre_payment_term) or ('mercadolibre_payment_term' in company._fields and company.mercadolibre_payment_term) or None
-                            if inmediate_or_not:
-                                meli_order_fields["payment_term_id"] = inmediate_or_not.id
-
-
-                        if partner_id:
-                            partner_already_set = (sorder and sorder.partner_id and sorder.partner_id.id == partner_id.id)
-                            if not partner_already_set:
-                                meli_order_fields.update({'partner_id': (partner_id and partner_id.id)})
-
-                        # [#caso-K03 cliente A] factura / entrega: al crear o si estan vacias; despues solo si nadie las cambio a mano
-                        sorder = sorder_pack
-                        self.env["sale.order"].browse(sorder_pack[:1].ids)._meli_merge_ml_addresses(
-                            meli_order_fields, invoice_partner=partner_invoice_id or None,
-                            shipping_partner=partner_shipping_id or None)
-
-                        if ("pack_id" in all_orders[0] and all_orders[0]["pack_id"]):
-                            meli_order_fields['name'] = "ML %s" % ( str(all_orders[0]["pack_id"]) )
-                            #meli_order_fields['pack_id'] = all_orders[0]["pack_id"]
-
-                        if (not sorder_pack and config.mercadolibre_seller_user):
-                            meli_order_fields["user_id"] = config.mercadolibre_seller_user.id
-                        if (not sorder_pack and config.mercadolibre_seller_team):
-                            meli_order_fields["team_id"] = config.mercadolibre_seller_team.id
-
-                        if (len(sorder_pack)):
-                            sorder_pack = sorder_pack[0]
-                            #_logger.info("Update sale.order pack")
-                            #_logger.info(meli_order_fields)
-                            is_locked = (sorder_pack and sorder_pack.state in ["done"]) or ("locked" in sorder_pack._fields and sorder_pack.locked)
-                            if (sorder_pack.state in ['sale','done']) or is_locked:
-                                del meli_order_fields["pricelist_id"]
-                            elif meli_order_fields.get("pricelist_id") == sorder_pack.pricelist_id.id:
-                                # [#462 OLPA] misma lista: no reescribir (recompute de lineas, ver orders.py)
-                                del meli_order_fields["pricelist_id"]
-
-                            #sorder_pack.meli_fix_team( meli=meli, config=config )
-                            if (sorder_pack.state in ['draft']):
-                                _logger.info("Pack Sale Order writing")
-                                sorder_pack.write(meli_order_fields)
-                            #sorder_pack.meli_fix_team( meli=meli, config=config )
-                        else:
-                            # Sanitize vals for compatibility with auditlog (copy.deepcopy)
-                            safe_fields = {}
-                            for k, v in meli_order_fields.items():
-                                if hasattr(v, '_ids'):
-                                    safe_fields[k] = v.id if len(v) == 1 else v.ids
-                                else:
-                                    safe_fields[k] = v
-                            sorder_pack = self.env["sale.order"].create(safe_fields)
-                            #_logger.info("Create sale.order pack: ALL PASS OK")
-                            if sorder_pack:
-                                sorder_pack.meli_fix_team( meli=meli, config=config )
-                                meli_message_post(order, "Sale order created (pack)!", config=config)
-                    
-                        if (sorder_pack.id):
-                            shipment.sale_order = sorder_pack
-                            sorder_pack.meli_shipment = shipment
-
-                            order.sale_order = sorder_pack
-                            order.shipping_cost = shipment.shipping_cost
-                            #order.shipping_seller_cost = shipment.shipping_seller_cost
-                            
-                            order.shipping_list_cost = shipment.shipping_list_cost
-
-                            #creating and updating all items related to ml.orders
-                            sorder_pack.meli_fee_amount = 0.0
-
-                            for mOrder in all_orders:
-                                #Each Order one product with one price and one quantity
-                                mOrder.sale_order = sorder_pack
-                                product_related_obj = mOrder.order_items and (mOrder.order_items[0].product_id or mOrder.order_items[0].posting_id.product_id)
-                                if not (product_related_obj):
-                                    #error = { 'error': 'No product related to meli_id '+str(Item['item']['id']), 'item': str(Item['item']) }
-                                    _logger.error("Error adding order line: product not found in database: " + str(mOrder.order_items and mOrder.order_items[0]["order_item_title"]) )
-                                    #mOrder and mOrder.message_post(body=str(error["error"])+"\n"+str(error["item"]),message_type=order_message_type)
-                                    continue;
-                                unit_price = mOrder.order_items and mOrder.order_items[0]["unit_price"]
-
-                                tax_field = SaleOrderLineTaxField( self )
-                                uom_field = SaleOrderLineUomField( self )
-                                saleorderline_item_fields = {
-                                    'company_id': company.id,
-                                    'order_id': shipment.sale_order.id,
-                                    'meli_order_item_id': mOrder.order_items[0]["order_item_id"],
-                                    'meli_order_item_iva': mOrder.order_items[0]["order_item_iva"],
-                                    'meli_order_item_variation_id': mOrder.order_items[0]["order_item_variation_id"],
-                                    'product_id': product_related_obj.id,
-                                    'product_uom_qty': mOrder.order_items[0]["quantity"],                                    
-                                    'name': product_related_obj.display_name or mOrder.order_items[0]["order_item_title"],
-                                }
-                                saleorderline_item_fields[uom_field] = product_related_obj.uom_id.id
-                                
-                                if (mOrder.fee_amount):
-                                    sorder_pack.meli_fee_amount = sorder_pack.meli_fee_amount + mOrder.fee_amount
-
-                                # 26.318 (#caso-K13 B): el descuento del PACK prorrateado por el bruto de ESTE ítem
-                                # (antes: el de la orden que disparó el sync, entero, en cada línea).
-                                saleorderline_item_fields.update( mOrder._set_product_unit_price( product_related_obj, mOrder.order_items[0], config=config,
-                                                                                                   items_total=_pack_gross or None, seller_discount=_pack_disc ) )
-
-                                saleorderline_item_ids = saleorderline_obj.search( [('meli_order_item_id','=',saleorderline_item_fields['meli_order_item_id']),
-                                                                                    ('meli_order_item_variation_id','=',saleorderline_item_fields['meli_order_item_variation_id']),
-                                                                                    ('order_id','=',shipment.sale_order.id)] )
-
-                                _adopted_line = False
-                                if not saleorderline_item_ids:
-                                    # 26.250 (#caso-K13 bug 6): adoptar la linea del mismo producto sin vinculo ML
-                                    # (la deja el usuario al cancelar y reconfirmar el carrito) en vez de crear otra.
-                                    saleorderline_item_ids = order._meli_adopt_unlinked_sale_line(sorder_pack, saleorderline_item_fields)
-                                    _adopted_line = bool(saleorderline_item_ids)
-                                if not saleorderline_item_ids:
-                                    # 26.229: nunca agregar lineas a una venta de pack ya confirmada/bloqueada.
-                                    if (sorder_pack.state in ('sale', 'done')) or ("locked" in sorder_pack._fields and sorder_pack.locked):
-                                        _logger.warning("MELI: pack %s confirmado (state=%s): NO se agrega la linea del item %s desde la sincronizacion", sorder_pack.name, sorder_pack.state, saleorderline_item_fields['meli_order_item_id'])
-                                        order._meli_note_line_not_added(sorder_pack, saleorderline_item_fields, config=config)
-                                    elif sorder_pack.amount_total<(sorder_pack.meli_paid_amount-(sorder_pack.meli_discount_seller_amount or sorder_pack.meli_coupon_amount)):
-                                        #_logger.info("Sale Order Pack Create line")
-                                        saleorderline_item_ids = saleorderline_obj.create( ( saleorderline_item_fields ))
-                                
-                                
-                                if saleorderline_item_ids and _adopted_line and ((sorder_pack.state in ('sale', 'done')) or ("locked" in sorder_pack._fields and sorder_pack.locked)):
-                                    # 26.250: linea adoptada en un pack confirmado: solo se vincula, no se tocan impuestos.
-                                    pass
-                                elif saleorderline_item_ids:
-                                    #_logger.info(saleorderline_item_ids:"+str(saleorderline_item_ids))
-                                    #_logger.info(product_related_obj taxes_id:"+str(product_related_obj.taxes_id))
-                                    #_logger.info(product_related_obj taxes_id:"+str(product_related_obj.taxes_id and product_related_obj.taxes_id.company_id))
-                                    #_logger.info(saleorderline_item_ids tax:"+str(saleorderline_item_ids[tax_field]))
-                                    #_logger.info(saleorderline_item_ids tax company_id:"+str(saleorderline_item_ids[tax_field].company_id))
-                                    # [26.326] pack: la compania es la de sorder_pack (sorder esta vacio si el pack es nuevo)
-                                    # — ver sale.order.line._meli_sync_line_taxes
-                                    saleorderline_item_ids._meli_sync_line_taxes( product_related_obj, sorder_pack, tax_field )
-                                    is_locked = ((sorder_pack and sorder_pack.state in ["done","sale"]) 
-                                                or ("locked" in sorder_pack._fields and sorder_pack.locked))
-                                    if (is_locked):
-                                        #_logger.warning("Orden bloqueada no se puede actualizar linea de la orden")
-                                        pass;
-                                    else:
-                                        #_logger.info("sale order line to write")
-                                        # [#caso-K15, 26.316] solo lo que cambio + precio de ML restituido si lo pisan
-                                        saleorderline_item_ids._meli_write_ml_line( saleorderline_item_fields, config=config )
-                    else:
-                        #_logger.info("partner receiver id not founded:"+str(ship_fields['receiver_id']))
-                        pass;
+        if ship_fields['pack_order'] and not shipment.sale_order:
+            raise ShipmentContractError('sale', 'pack_sale_incomplete')
 
         if (shipment):
             # FIX: Copy order.shipping_seller_cost to shipment BEFORE _update_sale_order_shipping_info
@@ -2183,36 +2128,72 @@ class mercadolibre_shipment(models.Model):
             if order and order.shipping_seller_cost:
                 shipment.shipping_seller_cost = order.shipping_seller_cost
 
-            shipment._update_sale_order_shipping_info( order, meli=meli, config=config )
+            shipment.with_context(meli_shipment_partial_address=True, meli_shipment_receiver=receiver)._update_sale_order_shipping_info( order, meli=meli, config=config )
 
         return shipment
 
-    def update_item( self, item=None ):
-        shipment = self
-        sitem = None
-        if not item or not "order_id" in item or not "item_id" in item:
+    def _meli_shipment_sale_line(self, sale, shipment_item, association, references):
+        """Resolve per-order binding; item_id alone cannot distinguish pack members."""
+        model = self.env['sale.order.line']
+        binding = json.loads(shipment_item.data or '{}')
+        domain = [('order_id', '=', sale.id), ('company_id', '=', sale.company_id.id),
+                  ('meli_order_item_id', '=', association['item_id']),
+                  ('meli_order_item_variation_id', '=', association['variation_id'] or False)]
+        if binding.get('sale_line_id'):
+            return model.search(domain + [('id', '=', binding['sale_line_id'])], limit=1)
+        candidates = model.search(domain)
+        multiplicity = sum((r['item_id'], r['variation_id']) ==
+                           (association['item_id'], association['variation_id']) for r in references)
+        bound_ids = set()
+        for item in self.shipment_items:
+            try:
+                data = json.loads(item.data or '{}')
+            except (ValueError, TypeError):
+                continue
+            if isinstance(data, dict) and data.get('sale_line_id'):
+                bound_ids.add(data['sale_line_id'])
+        unbound = candidates.filtered(lambda line: line.id not in bound_ids)
+        if len(unbound) > 1 or (unbound and multiplicity > 1):
+            raise ShipmentContractError('sale.lines', 'ambiguous_legacy_binding')
+        return unbound
+
+    def update_item(self, item=None, seller_id=None):
+        """Persist one validated order/item/variation association, including quantity."""
+        self.ensure_one()
+        if not item:
             return None
-
-        #_logger.info("update shipment:"+str(item))
-        if "variation_id" in item and item["variation_id"]:
-            sitem = self.env["mercadolibre.shipment.item"].search([ ("shipment_id","=",shipment.id),("order_id","=",item["order_id"]), ("item_id","=",item["item_id"]), ("variation_id","=",item["variation_id"]) ],limit=1)
-        else:
-            sitem = self.env["mercadolibre.shipment.item"].search([ ("shipment_id","=",shipment.id),("order_id","=",item["order_id"]), ("item_id","=",item["item_id"])],limit=1)
-
-        ifields = {
-            "name": str(item["description"])+"-"+str(item["item_id"])+"-"+str(item["variation_id"])+"-"+str(item["order_id"]),
-            "item_id": str(item["item_id"]),
-            "variation_id": str(item["variation_id"]),
-            "order_id": str(item["order_id"]),
-            "shipment_id": shipment.id,
-            "data": str(item)
-        }
-        #_logger.info("update shipment ifields:"+str(ifields))
-        if sitem:
-            sitem.write(ifields)
-        else:
-            sitem = self.env["mercadolibre.shipment.item"].create(ifields)
-        return sitem
+        expected_seller = seller_id or self.sender_id
+        if self.sender_id and str(expected_seller) != self.sender_id:
+            raise ShipmentContractError('shipment.item', 'seller_mismatch')
+        reference = normalize_shipment_orders([item], expected_seller)['references'][0]
+        variation = reference['variation_id'] or False
+        domain = [('shipment_id', '=', self.id), ('order_id', '=', reference['order_id']),
+                  ('item_id', '=', reference['item_id']), ('variation_id', '=', variation)]
+        model = self.env['mercadolibre.shipment.item']
+        matches = model.search(domain, limit=2)
+        # Repair only the exact old literal-null encoding; never match arbitrary variants.
+        if not matches and not variation:
+            matches = model.search(domain[:-1] + [('variation_id', 'in', ['None', 'False'])], limit=2)
+        if len(matches) > 1:
+            raise ShipmentContractError('shipment.item', 'ambiguous_existing_reference')
+        data = deepcopy(item)
+        if matches and matches.data:
+            try:
+                previous = json.loads(matches.data)
+            except (ValueError, TypeError):
+                previous = {}
+            if isinstance(previous, dict) and previous.get('sale_line_id'):
+                data['sale_line_id'] = previous['sale_line_id']
+        vals = dict(name='%s-%s-%s' % (item.get('description') or reference['item_id'],
+                                     variation or '', reference['order_id']),
+                    description=item.get('description') or reference['item_id'],
+                    item_id=reference['item_id'], variation_id=variation,
+                    order_id=reference['order_id'], shipment_id=self.id,
+                    data=json.dumps(data, ensure_ascii=False, sort_keys=True))
+        if matches:
+            matches.write(vals)
+            return matches
+        return model.create(vals)
 
     # un caso (un cliente) -- estados del ENVIO que ya no cambian: no se vuelven a consultar.
     # not_delivered NO es terminal en general (returning_to_sender -> returned), salvo
@@ -2231,45 +2212,29 @@ class mercadolibre_shipment(models.Model):
         return True
 
     def _meli_resync_status_vals(self, meli):
-        """un caso - UN GET /shipments/<id> y devuelve los vals de ESTADO si cambio ({} si no).
-
-        No escribe nada: quien llama aplica los vals en un cursor corto aparte (ver
-        mercadolibre.orders._meli_apply_shipment_refresh). Es la parte de estado de
-        fetch_shipment (status, substatus, fechas de status_history, last_updated,
-        tracking) sin el resto (costos, items, direccion, venta), que no cambia con el
-        avance del envio y que ya refresca fetch_shipment cuando la ORDEN cambia."""
+        """New-contract state + history, no writes and no inferred return/visit dates."""
         self.ensure_one()
-        if not self.shipping_id or not meli or meli.access_token == "PASIVA":
+        if not self.shipping_id or not meli or meli.access_token == 'PASIVA':
             return {}
-        response = meli.get("/shipments/" + str(self.shipping_id), {'access_token': meli.access_token})
-        ship_json = response and response.json() or {}
-        if not isinstance(ship_json, dict) or "error" in ship_json or not ship_json.get("status"):
-            return {}
-        new_status = ship_json.get("status") or ""
-        new_substatus = ship_json.get("substatus") or ""
-        if new_status == (self.status or "") and new_substatus == (self.substatus or ""):
-            return {}
-        vals = {
-            "status": new_status,
-            "substatus": new_substatus,
-            "name": "MSO [" + str(self.shipping_id) + "] " + str(new_status) + "/" + str(new_substatus or None),
-        }
-        if ship_json.get("last_updated"):
-            vals["last_updated"] = ml_datetime(ship_json["last_updated"])
-        if ship_json.get("tracking_number") and not self.tracking_number:
-            vals["tracking_number"] = ship_json["tracking_number"]
-        sh = ship_json.get("status_history") or {}
-        if isinstance(sh, dict) and sh:
-            if "status_history_json" in self._fields:
-                try:
-                    vals["status_history_json"] = json.dumps(sh)
-                except Exception:
-                    pass
-            for key in ("date_handling", "date_ready_to_ship", "date_shipped", "date_delivered",
-                        "date_first_visit", "date_not_delivered", "date_returned", "date_cancelled"):
-                if sh.get(key) and key in self._fields:
-                    vals[key] = ml_datetime(sh[key])
-        return vals
+        raw = self._meli_shipment_resource_json(meli, self.shipping_id)
+        normalized = normalize_shipment(raw, self.shipping_id)
+        if not shipment_actionable(normalized):
+            raise ShipmentContractError('shipment', 'unknown_or_incomplete_logistics')
+        sender = normalized['values'].get('sender_id')
+        if not self.sender_id or sender != self.sender_id:
+            raise ShipmentContractError('shipment.sender', 'seller_mismatch')
+        history = normalize_history(self._meli_shipment_resource_json(
+            meli, self.shipping_id, 'history'))
+        allowed = {'status', 'substatus', 'last_updated', 'tracking_number', 'tracking_method'}
+        vals = {k: v for k, v in normalized['values'].items() if k in allowed}
+        vals.update(history['values'])
+        for key, value in list(vals.items()):
+            if key.startswith('date_') and key in self._fields and self[key]:
+                vals[key] = min(self[key], value)
+        vals['name'] = 'MSO [%s] %s/%s' % (self.shipping_id, vals['status'],
+                                          vals.get('substatus', self.substatus) or '')
+        # Missing fields do not clear dates/tracking already confirmed locally.
+        return {k: v for k, v in vals.items() if k in self._fields and self[k] != v}
 
     def update( self, context=None, meli=None, config=None ):
 

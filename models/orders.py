@@ -20,6 +20,7 @@
 ##############################################################################
 
 from odoo import fields, models, api
+from .shipment_contract import ShipmentContractError, normalize_shipment, normalize_history, shipment_actionable
 from odoo.tools import html_escape
 from odoo.exceptions import UserError
 from odoo.tools.translate import _
@@ -2049,17 +2050,40 @@ class sale_order(models.Model):
         return mode
 
     def _meli_cancel_fetch(self, meli, path):
-        """UN GET a la API de ML con timeout. Devuelve el json o un dict con 'error'.
-        Separado para poder mockear la red en los tests."""
+        """Read only; shipment responses are validated before cancellation policy."""
         try:
+            if path.startswith('/shipments/'):
+                ship_id = path.removeprefix('/shipments/')
+                model = self.env['mercadolibre.shipment']
+                raw = model._meli_shipment_resource_json(meli, ship_id,
+                                                        timeout=self._MELI_CANCEL_HTTP_TIMEOUT)
+                normalized = normalize_shipment(raw, ship_id)
+                if not shipment_actionable(normalized) or 'substatus' not in raw:
+                    raise ShipmentContractError('shipment', 'incomplete_cancellation_context')
+                seller = str(self._meli_cancel_config().mercadolibre_seller_id or '')
+                if normalized['values'].get('sender_id') != seller:
+                    raise ShipmentContractError('shipment.sender', 'seller_mismatch')
+                history = normalize_history(model._meli_shipment_resource_json(
+                    meli, ship_id, 'history', timeout=self._MELI_CANCEL_HTTP_TIMEOUT))
+                # Internal policy adapter, never a legacy remote-format fallback.
+                return dict(id=ship_id, status=normalized['values']['status'],
+                            substatus=normalized['values'].get('substatus'),
+                            logistic_type=normalized['logistic']['type'],
+                            status_history=history['values'])
             response = meli.get(path, {'access_token': meli.access_token,
                                        'timeout': self._MELI_CANCEL_HTTP_TIMEOUT})
-            rjson = response.json()
-            if rjson is None:
-                return {'error': 'empty', 'message': 'respuesta vacia'}
-            return rjson
-        except Exception as e:
-            return {'error': 'exception', 'message': str(e)}
+            if callable(getattr(meli, 'snapshot', None)):
+                snapshot = meli.snapshot()
+                if not snapshot or not snapshot.ok or snapshot.status_code != 200:
+                    return {'error': 'http_or_transport'}
+                rjson = snapshot.json()
+            else:
+                rjson = response.json()
+            return rjson if rjson is not None else {'error': 'empty', 'message': 'respuesta vacia'}
+        except ShipmentContractError as exc:
+            return {'error': str(exc)}
+        except Exception:
+            return {'error': 'exception', 'message': 'consulta fallida'}
 
     def _meli_cancel_context(self, order_json=None, meli=None, config=None):
         """Lee la foto FRESCA de ML para decidir la cancelacion. SOLO LECTURA: no escribe.
@@ -2105,6 +2129,13 @@ class sale_order(models.Model):
             if isinstance(oj, dict) and (oj.get('shipping') or {}).get('id'):
                 ship_id = str(oj['shipping']['id'])
                 break
+        ship_ids = {str(oj['shipping']['id']) for oj in order_jsons
+                    if isinstance(oj, dict) and isinstance(oj.get('shipping'), dict)
+                    and oj['shipping'].get('id')}
+        if len(ship_ids) > 1:
+            ctx = _meli_cd.build_cancel_context(order_jsons, None, ship_id)
+            ctx.update(ok=False, missing='multiples envios: requiere revision')
+            return ctx
         shipment_json = None
         if ship_id:
             if not meli:
@@ -4075,6 +4106,8 @@ class mercadolibre_orders(models.Model):
         con el CP del JSON. Dos cambios reales de direccion por import = dos mensajes de seguimiento
         (contact_address_inline) en el contacto, en cada resync.
         """
+        if not Shipment or not Shipment.receiver_address_line:
+            return None
         return {
             'receiver_address': Shipment.receiver_address_line,
             'address_line': Shipment.receiver_address_line,
@@ -4110,7 +4143,7 @@ class mercadolibre_orders(models.Model):
     def city(self,  Receiver={}, Buyer={} ):
         full_city = ''
         if (Receiver and 'city' in Receiver):
-            full_city = Receiver['city']['name']
+            full_city = Receiver['city'].get('name') or ''
         if ( Buyer and 'billing_info' in Buyer and 'CITY_NAME' in Buyer['billing_info'] ):
             binfo = Buyer['billing_info']
             full_city = str(('CITY_NAME' in binfo and binfo['CITY_NAME']) or '')
@@ -5292,6 +5325,8 @@ class mercadolibre_orders(models.Model):
 
     def orders_update_order_json( self, data, context=None, config=None, meli=None ):
 
+        shipment_cache = {}
+
         oid = data["id"]
         order_json = data["order_json"]
         #_logger.info( "data:" + str(data) )
@@ -5305,6 +5340,10 @@ class mercadolibre_orders(models.Model):
             config = company
         if not meli:
             meli = self.env['meli.util'].get_new_instance(company)
+
+        if (order_json.get('shipping') or {}).get('id') and meli.access_token != 'PASIVA':
+            if str((order_json.get('seller') or {}).get('id')) != str(config.mercadolibre_seller_id):
+                return {'error': 'order_seller_mismatch', 'shipment_pending': True}
 
         saleorder_obj = self.env['sale.order']
         saleorderline_obj = self.env['sale.order.line']
@@ -5405,8 +5444,10 @@ class mercadolibre_orders(models.Model):
         if (oid):
             order = order_obj.browse(oid )
             if (order):
+                if order.company_id != company:
+                    return {'error': 'order_company_mismatch', 'shipment_pending': True}
                 #_logger.info(order)
-                sorder_s = saleorder_obj.search([ ('meli_order_id','=',order.order_id) ] )
+                sorder_s = saleorder_obj.search([ ('meli_order_id','=',order.order_id) ] + company_only_domain )
                 if (sorder_s):
                     #_logger.info(sorder_s)
                     if (len(sorder_s)>1):
@@ -5415,15 +5456,15 @@ class mercadolibre_orders(models.Model):
                         sorder = sorder_s
         else:
         #we search for existing order with same order_id => "id"
-            order_s = order_obj.search([ ('order_id','=','%s' % (str(order_json["id"]))) ] )
+            order_s = order_obj.search([ ('order_id','=','%s' % (str(order_json["id"]))) ] + company_only_domain )
             if (order_s):
                 if (len(order_s)>1):
-                    order = order_s[0]
+                    return {'error': 'order_ambiguous', 'shipment_pending': True}
                 else:
                     order = order_s
             #    order = order_obj.browse(order_s[0] )
 
-            sorder_s = saleorder_obj.search([ ('meli_order_id','=','%s' % (str(order_json["id"]))) ] )
+            sorder_s = saleorder_obj.search([ ('meli_order_id','=','%s' % (str(order_json["id"]))) ] + company_only_domain )
             if (sorder_s):
                 if (len(sorder_s)>1):
                     sorder = sorder_s[0]
@@ -5431,6 +5472,15 @@ class mercadolibre_orders(models.Model):
                     sorder = sorder_s
             #if (sorder_s and len(sorder_s)>0):
             #    sorder = saleorder_obj.browse(sorder_s[0] )
+
+        if order and (order_json.get('shipping') or {}).get('id') and meli.access_token != 'PASIVA':
+            import ast as _seller_ast
+            try:
+                stored_seller = _seller_ast.literal_eval(order.seller or '{}')
+            except (ValueError, SyntaxError):
+                stored_seller = {}
+            if not isinstance(stored_seller, dict) or str(stored_seller.get('id')) != str(config.mercadolibre_seller_id):
+                return {'error': 'stored_order_seller_mismatch', 'shipment_pending': True}
 
         if (sorder and sorder.meli_update_forbidden):
             # 26.309 (caso-K02): freno sin escritura. WARNING una vez por venta (era ERROR en cada
@@ -5518,20 +5568,18 @@ class mercadolibre_orders(models.Model):
                     billing_full_name += ' ' + _billing_ln.strip().title()
             billing_full_name = billing_full_name or _billing_bn or self.buyer_full_name(Buyer)
             Receiver = False
-            if ('shipping' in order_json and order_json['shipping']):
-                if ('receiver_address' in order_json['shipping']):
-                    Receiver = order_json['shipping']['receiver_address']
-                elif ('id' in order_json['shipping']):
-                    Shipment = self.env["mercadolibre.shipment"].search([('shipping_id','=',order_json['shipping']["id"])],limit=1)
-                    #_logger.info("Shipment:"+str(Shipment))
-                    if (len(Shipment)==1):
-                        Receiver = self._meli_receiver_from_shipment(Shipment)
-                    else:
-                        shipres = meli.get("/shipments/"+ str(order_json['shipping']['id']),  {'access_token':meli.access_token })
-                        if shipres:
-                            shpjson = shipres.json()
-                            if "receiver_address" in shpjson:
-                                Receiver = shpjson["receiver_address"]
+            shipping = order_json.get('shipping') or {}
+            if shipping.get('id') and meli.access_token != 'PASIVA':
+                try:
+                    Receiver = shipment_obj._meli_shipment_receiver(
+                        meli, shipping['id'], cache=shipment_cache,
+                        seller_id=config.mercadolibre_seller_id) or False
+                except ShipmentContractError as exc:
+                    _logger.warning('Early shipment pending: %s', exc)
+                    return {'error': str(exc), 'shipment_pending': True}
+            elif shipping.get('receiver_address'):
+                # Orders without remote shipment and the explicit PASIVA producer.
+                Receiver = shipping['receiver_address']
             #_logger.info("Buyer:"+str(Buyer) )
             #_logger.info(order_json)
             #_logger.info("Buyer:"+str(Buyer) )
@@ -7767,7 +7815,9 @@ class mercadolibre_orders(models.Model):
         if (1==1 or config.mercadolibre_cron_get_orders_shipment):
             #_logger.info("Updating order: Shipment: "+str(order.shipping_id))
             if (order and order.shipping_id):
-                shipment = shipment_obj.fetch_shipment( order, meli=meli, config=config )
+                shipment = shipment_obj.fetch_shipment( order, meli=meli, config=config, shipment_cache=shipment_cache )
+                if isinstance(shipment, dict) and shipment.get("shipment_pending"):
+                    return shipment
                 if shipment and not isinstance(shipment, dict):
                     order.shipment = shipment
                     # NOTE: shipping_seller_cost copy is now also done inside fetch_shipment
@@ -8433,7 +8483,7 @@ class mercadolibre_orders(models.Model):
                 ship_env = api.Environment(ship_cr, self.env.uid, dict(self.env.context, tracking_disable=True))
                 Shipment = ship_env["mercadolibre.shipment"]
                 for sid in free_ids:
-                    Shipment.browse(sid).write(updates[sid])
+                    Shipment.browse(sid).with_context(meli_shipment_operational=True).write(updates[sid])
                     applied += 1
                 ship_env.flush_all()
         except Exception as e:

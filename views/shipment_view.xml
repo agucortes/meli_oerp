@@ -18,7 +18,7 @@
                   <field name="receiver_address_name"/>
                   <field name="mode"/>
                   <field name="shipping_mode"/>
-                  <field name="order_cost"/>
+                  <field name="order_cost" string="Importe historico (sin equivalencia API)"/>
                   <field name="base_cost"  invisible="1"/>
                   <field name="tracking_number"/>
                   <field name="logistic_type" optional="show"/>
@@ -77,8 +77,8 @@
                         <field name="company_id"/>
                         <field name="date_created"/>
                         <field name="last_updated"/>
-                        <field name="order_cost"/>
-                        <field name="base_cost"/>
+                        <field name="order_cost" string="Importe historico (sin equivalencia API)"/>
+                        <field name="base_cost" string="Costo base historico (sin equivalencia API)"/>
                         <field name="promoted_amount"/>
                         <field name="shipping_seller_cost"  widget="monetary"/>
                         <field name="shipping_cost"  widget="monetary"/>

@@ -1,0 +1,20 @@
+[
+  {
+    "order_id": "900000010",
+    "pack_id": "900000020",
+    "item_id": "MLA900000030",
+    "variation_id": null,
+    "user_product_id": null,
+    "seller_id": 900000002,
+    "requested_quantity": 1
+  },
+  {
+    "order_id": "900000011",
+    "pack_id": "900000020",
+    "item_id": "MLA900000031",
+    "variation_id": 900000040,
+    "user_product_id": null,
+    "seller_id": 900000002,
+    "requested_quantity": 2
+  }
+]

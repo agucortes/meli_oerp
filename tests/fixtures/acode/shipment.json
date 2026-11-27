@@ -1,0 +1,58 @@
+{
+  "id": 900000001,
+  "status": "ready_to_ship",
+  "substatus": "ready_to_print",
+  "date_created": "2026-11-25T10:00:00-03:00",
+  "last_updated": "2026-11-25T10:05:00-03:00",
+  "source": {
+    "site_id": "MLA"
+  },
+  "origin": {
+    "sender_id": 900000002
+  },
+  "destination": {
+    "receiver_id": 900000003,
+    "receiver_name": "Persona de prueba",
+    "comments": null,
+    "shipping_address": {
+      "address_id": 900000004,
+      "address_line": "Calle de Prueba 123",
+      "street_name": "Calle de Prueba",
+      "street_number": "123",
+      "zip_code": "5000",
+      "city": {
+        "id": null,
+        "name": "Córdoba"
+      },
+      "state": {
+        "id": "AR-X",
+        "name": "Córdoba"
+      },
+      "country": {
+        "id": "AR",
+        "name": "Argentina"
+      },
+      "comment": null,
+      "latitude": 0,
+      "longitude": 0
+    }
+  },
+  "logistic": {
+    "mode": "me2",
+    "type": "drop_off",
+    "direction": "forward"
+  },
+  "lead_time": {
+    "cost": 100,
+    "list_cost": 150,
+    "currency_id": "ARS",
+    "shipping_method": {
+      "id": 900001,
+      "name": "Entrega de prueba",
+      "type": "standard",
+      "deliver_to": "address"
+    }
+  },
+  "tracking_number": "TRACK-TEST-001",
+  "tracking_method": "Transportista de prueba"
+}

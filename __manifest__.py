@@ -9,8 +9,9 @@
 {
     'name': 'MercadoLibre Publisher / Mercado Libre Odoo Connector',
     'summary': 'MercadoLibre Publisher / Mercado Libre Odoo Connector',
-    'version': '18.0.26.376',
-    'author': 'Moldeo Interactive',
+    'version': '18.0.26.376.1',
+    'author': 'Moldeo Interactive, ACode Solutions',
+    'maintainer': 'ACode Solutions',
     'website': 'https://www.moldeointeractive.com',
     "category": "Sales",
     "depends": ['base', 'product','sale_management','website_sale','stock','delivery'],
@@ -42,7 +43,7 @@
         'views/carrier_mapping_view.xml',
         'views/notifications_view.xml',
         'views/meli_proxy_audit_view.xml',
-        #'views/res_config_settings.xml',
+        'views/res_config_settings.xml',
         'wizard/meli_consult_category_wizard.xml'
     ],
     'price': '350.00',

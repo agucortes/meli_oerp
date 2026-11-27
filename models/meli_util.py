@@ -8,6 +8,8 @@ from odoo.tools.translate import _
 import requests
 from requests.adapters import HTTPAdapter
 import json
+from copy import deepcopy
+from dataclasses import dataclass, field
 import time as _meli_time
 try:
     from urllib import urlencode
@@ -303,6 +305,30 @@ if _versions.MELI_SDK_AVAILABLE:
 # ---------------------------------------------------------------------------
 #  MeliApiNoSDK — implementación con requests puro
 # ---------------------------------------------------------------------------
+@dataclass(frozen=True)
+class MeliResponseSnapshot:
+    """Detached operation result, without a session or request headers.
+
+    ``ok`` describes transport/JSON errors, not business synchronization. In
+    particular, callers must still inspect warnings in successful API bodies.
+    The body may contain sensitive data (including OAuth tokens); do not log it.
+    """
+
+    status_code: int | None
+    response_headers: dict
+    error_kind: str | None
+    json_valid: bool
+    rjson: object = field(repr=False)
+
+    def json(self):
+        return deepcopy(self.rjson)
+
+    @property
+    def ok(self):
+        return (self.status_code is not None
+                and 200 <= self.status_code < 300 and self.error_kind is None)
+
+
 class MeliApiNoSDK:
     """
     Cliente API de MercadoLibre sin dependencia del SDK oficial.
@@ -420,6 +446,54 @@ class MeliApiNoSDK:
         self.config = config or configuration
         self.base_url = self.config.host
         self._session = self.config.get_session()
+        self._reset_response()
+
+    def _reset_response(self):
+        """An operation must never inherit the previous response's metadata."""
+        self.status_code = None
+        self.response_headers = {}
+        self.error_kind = None
+        self.json_valid = False
+        self.response = self.rjson = None
+        self._response_snapshot = None
+
+    def _response_metadata(self, resp):
+        self.status_code = resp.status_code
+        # Allowlist: never retain cookies/authentication headers in metadata.
+        allowed = {'content-type', 'retry-after', 'x-request-id',
+                   'x-correlation-id', 'x-version'}
+        self.response_headers = {
+            key.lower(): value for key, value in resp.headers.items()
+            if key.lower() in allowed
+        }
+
+    def _store_response(self, body):
+        self.response = self.rjson = body
+        self._response_snapshot = MeliResponseSnapshot(
+            self.status_code, deepcopy(self.response_headers), self.error_kind,
+            self.json_valid, deepcopy(body))
+        return body
+
+    def snapshot(self):
+        """Copy the last completed operation; None before any response.
+
+        get/post/put/delete still return self for legacy consumers. Capture
+        ``client.snapshot()`` before another operation to retain its result.
+        Mutating .rjson or a returned snapshot cannot alter the stored snapshot.
+        The client/session is still sequential, not thread-safe.
+        """
+        return deepcopy(self._response_snapshot)
+
+    def _transport_error(self, exc, body):
+        # Requests exceptions may include an actual response (e.g. redirects).
+        # Do not test its truthiness: HTTP error Responses evaluate to False.
+        self.status_code = None
+        self.response_headers = {}
+        if exc.response is not None:
+            self._response_metadata(exc.response)
+        self.error_kind = 'transport'
+        self.json_valid = False
+        return self._store_response(body)
 
     def _abs_url(self, path):
         """Convierte un path relativo a URL absoluta"""
@@ -440,19 +514,30 @@ class MeliApiNoSDK:
         inadvertida porque no dejaba ni un log.
         Ahora un status >= 400 con body vacío se convierte en un dict de error explícito.
         """
+        self._response_metadata(resp)
+        self.json_valid = False
+        self.error_kind = 'http' if not 200 <= self.status_code < 300 else None
         try:
-            return resp.json()
-        except Exception:
+            body = resp.json()
+            self.json_valid = True
+            if self.error_kind is None and isinstance(body, dict) and (
+                    body.get('error') or body.get('code') == 'unauthorized'):
+                self.error_kind = 'api'
+        except ValueError:
             texto = resp.text
-            status = getattr(resp, "status_code", 200) or 200
+            status = self.status_code
+            if self.error_kind is None and not (status in (204, 205) and not texto):
+                self.error_kind = 'invalid_json'
             if not texto and status >= 400:
                 _logger.warning("respuesta VACIA con status %s (%s) — se reporta como error, "
                                 "antes se interpretaba como exito",
                                 status, getattr(resp, "url", "?"))
-                return {"error": "http_%s" % status,
+                body = {"error": "http_%s" % status,
                         "status": status,
                         "message": "respuesta vacia con status %s" % status}
-            return texto
+            else:
+                body = texto
+        return self._store_response(body)
 
     def need_login(self):
         return self.needlogin_state
@@ -468,6 +553,7 @@ class MeliApiNoSDK:
         - Retorna self
         - Absorbe kwargs desconocidos de forma segura (nunca TypeError por firma)
         """
+        self._reset_response()
         import time as _time_module
         _t_start = _time_module.time() if MeliApiNoSDK._benchmark_enabled else 0
         _original_path = path
@@ -541,7 +627,7 @@ class MeliApiNoSDK:
                 "message": str(e),
                 "get_url": path
             }
-            self.response = self.rjson
+            self._transport_error(e, self.rjson)
         finally:
             if MeliApiNoSDK._benchmark_enabled:
                 self._record_benchmark('get', _original_path, _time_module.time() - _t_start)
@@ -566,6 +652,7 @@ class MeliApiNoSDK:
         - Mantiene self.response y self.rjson
         - Retorna self
         """
+        self._reset_response()
         import time as _time_module
         _t_start = _time_module.time() if MeliApiNoSDK._benchmark_enabled else 0
         _original_path = path
@@ -629,7 +716,7 @@ class MeliApiNoSDK:
                 "message": str(e),
                 "post_url": path
             }
-            self.response = self.rjson
+            self._transport_error(e, self.rjson)
         finally:
             if MeliApiNoSDK._benchmark_enabled:
                 self._record_benchmark('post', _original_path, _time_module.time() - _t_start)
@@ -654,6 +741,7 @@ class MeliApiNoSDK:
         - Mantiene self.response y self.rjson
         - Retorna self
         """
+        self._reset_response()
         import time as _time_module
         _t_start = _time_module.time() if MeliApiNoSDK._benchmark_enabled else 0
         _original_path = path
@@ -702,7 +790,7 @@ class MeliApiNoSDK:
                 "cause": "request_exception",
                 "message": str(e)
             }
-            self.response = self.rjson
+            self._transport_error(e, self.rjson)
         finally:
             if MeliApiNoSDK._benchmark_enabled:
                 self._record_benchmark('put', _original_path, _time_module.time() - _t_start)
@@ -727,6 +815,7 @@ class MeliApiNoSDK:
         - Mantiene self.response y self.rjson
         - Retorna self
         """
+        self._reset_response()
         import time as _time_module
         _t_start = _time_module.time() if MeliApiNoSDK._benchmark_enabled else 0
         _original_path = path
@@ -768,7 +857,7 @@ class MeliApiNoSDK:
                 "cause": "request_exception",
                 "message": str(e)
             }
-            self.response = self.rjson
+            self._transport_error(e, self.rjson)
         finally:
             if MeliApiNoSDK._benchmark_enabled:
                 self._record_benchmark('delete', _original_path, _time_module.time() - _t_start)
@@ -780,6 +869,7 @@ class MeliApiNoSDK:
         Upload de archivos usando multipart/form-data (sin SDK).
         Los archivos se pasan en el parámetro files.
         """
+        self._reset_response()
         atok = params.get("access_token", "") or ""
         timeout = params.get("timeout", 60)
 
@@ -803,7 +893,7 @@ class MeliApiNoSDK:
         except requests.RequestException as e:
             _logger.warning("UPLOAD %s error: %s", path, str(e))
             self.rjson = {"error": str(e)}
-            self.response = self.rjson
+            self._transport_error(e, self.rjson)
 
         return self
 
@@ -811,6 +901,7 @@ class MeliApiNoSDK:
         """
         Upload de archivos usando Authorization Bearer (sin SDK).
         """
+        self._reset_response()
         atok = params.get("access_token", "") or ""
         timeout = params.get("timeout", 60)
 
@@ -833,7 +924,7 @@ class MeliApiNoSDK:
         except requests.RequestException as e:
             _logger.warning("UPLOADFILES %s error: %s", path, str(e))
             self.rjson = {"error": str(e)}
-            self.response = self.rjson
+            self._transport_error(e, self.rjson)
 
         return self
 
@@ -866,6 +957,7 @@ class MeliApiNoSDK:
         Obtiene access_token usando authorization_code (sin SDK).
         POST a <host de meli_api_url>/oauth/token
         """
+        self._reset_response()
         if redirect_uri:
             self.redirect_uri = redirect_uri
 
@@ -901,13 +993,14 @@ class MeliApiNoSDK:
 
         except requests.RequestException as e:
             _logger.error("authorize error: %s", str(e))
-            return {"error": "authorize_error", "message": str(e)}
+            return self._transport_error(e, {"error": "authorize_error", "message": str(e)})
 
     def get_refresh_token(self, code=None, redirect_uri=None):
         """
         Renueva access_token usando refresh_token (sin SDK).
         POST a <host de meli_api_url>/oauth/token
         """
+        self._reset_response()
         data = {
             'grant_type': 'refresh_token',
             'client_id': self.client_id,
@@ -939,7 +1032,7 @@ class MeliApiNoSDK:
 
         except requests.RequestException as e:
             _logger.error("get_refresh_token error: %s", str(e))
-            return {"error": "refresh_token_error", "message": str(e)}
+            return self._transport_error(e, {"error": "refresh_token_error", "message": str(e)})
 
     def get_sale_terms(self, category_id=None, sale_term_id=None, productjson=None):
         """Obtiene los términos de venta para una categoría"""
@@ -974,6 +1067,7 @@ class MeliApiNoSDK:
         Obtiene stock de user-product con x-version header (sin SDK).
         Retorna (data, x_version)
         """
+        self._reset_response()
         url = self._abs_url(f"user-products/{up_id}/stock")
 
         headers = {
@@ -989,7 +1083,7 @@ class MeliApiNoSDK:
 
         except requests.RequestException as e:
             _logger.warning("get_user_product_stock_with_version error: %s", str(e))
-            return {"error": str(e)}, None
+            return self._transport_error(e, {"error": str(e)}), None
 
 
 # ---------------------------------------------------------------------------

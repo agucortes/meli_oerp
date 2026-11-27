@@ -1,0 +1,12 @@
+[
+  {
+    "status": "ready_to_ship",
+    "substatus": "printed",
+    "date": "2026-11-25T14:00:00Z"
+  },
+  {
+    "status": "handling",
+    "substatus": null,
+    "date": "2026-11-25T13:00:00Z"
+  }
+]

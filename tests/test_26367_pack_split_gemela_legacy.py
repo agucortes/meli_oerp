@@ -38,7 +38,9 @@ class TestPackSplitGemelaLegacy(TransactionCase):
         cls.wh = cls.env["stock.warehouse"].search([("company_id", "=", cls.co.id)], limit=1)
         cls.cust = cls.env["res.partner"].create({"name": "Comprador ML 502"})
         cls.co.mercadolibre_return_mode = "done"
-        cls.co.mercadolibre_invoice_cancel_mode = "manual"
+        # Community core uses the same "manual" fallback when the optional field is absent.
+        if "mercadolibre_invoice_cancel_mode" in cls.co._fields:
+            cls.co.mercadolibre_invoice_cancel_mode = "manual"
         cls.co.mercadolibre_cancel_mode = "legacy"
         if "mercadolibre_cancel_auto_from" in cls.co._fields:
             cls.co.mercadolibre_cancel_auto_from = False
