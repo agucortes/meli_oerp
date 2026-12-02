@@ -266,7 +266,7 @@ class res_company(models.Model):
 
     def cron_meli_process_post_stock( self, meli=None ):
 
-        company = self.env.user.company_id
+        company = self if len(self) == 1 else self.env.company
 
         if not meli:
             meli = self.env['meli.util'].get_new_instance(company)
@@ -280,7 +280,7 @@ class res_company(models.Model):
 
     def cron_meli_process_post_stock_rt( self, meli=None ):
 
-        company = self.env.user.company_id
+        company = self if len(self) == 1 else self.env.company
 
         if not meli:
             meli = self.env['meli.util'].get_new_instance(company)
@@ -293,7 +293,7 @@ class res_company(models.Model):
 
     def cron_meli_process_post_price( self, meli=None ):
 
-        company = self.env.user.company_id
+        company = self if len(self) == 1 else self.env.company
 
         if not meli:
             meli = self.env['meli.util'].get_new_instance(company)
@@ -1760,7 +1760,7 @@ class res_company(models.Model):
         OPTIMIZED: Uses single SQL query with NULLS FIRST ordering instead of two ORM searches.
         Uses list append + join instead of string concatenation for logs/errors.
         """
-        company = self.env.user.company_id
+        company = self if len(self) == 1 else self.env.company
         if not company.mercadolibre_cron_post_update_stock:
             return {}
 
@@ -1770,11 +1770,12 @@ class res_company(models.Model):
         # OPTIMIZED: Single SQL query with NULLS FIRST ordering instead of two separate ORM searches
         # This is more efficient and reduces database round trips
         self.env.cr.execute("""
-            SELECT id FROM product_product
-            WHERE meli_pub IS TRUE
-            AND meli_id LIKE 'M%%'
-            AND (company_id IS NULL OR company_id = %s)
-            ORDER BY meli_stock_update ASC NULLS FIRST
+            SELECT pp.id FROM product_product pp
+            JOIN product_template pt ON pt.id = pp.product_tmpl_id
+            WHERE pp.meli_pub IS TRUE
+            AND pp.meli_id LIKE 'M%%'
+            AND (pt.company_id IS NULL OR pt.company_id = %s)
+            ORDER BY pp.meli_stock_update ASC NULLS FIRST
         """, (company.id,))
         product_ids = self.env['product.product'].browse([r[0] for r in self.env.cr.fetchall()])
 
@@ -1866,7 +1867,7 @@ class res_company(models.Model):
         Uses list append + join instead of string concatenation for logs/errors.
         Real-time variant for urgent stock updates.
         """
-        company = self.env.user.company_id
+        company = self if len(self) == 1 else self.env.company
         if not company.mercadolibre_cron_post_update_stock:
             return {}
 
@@ -1875,11 +1876,12 @@ class res_company(models.Model):
 
         # OPTIMIZED: Single SQL query with NULLS FIRST ordering instead of two separate ORM searches
         self.env.cr.execute("""
-            SELECT id FROM product_product
-            WHERE meli_pub IS TRUE
-            AND meli_id LIKE 'M%%'
-            AND (company_id IS NULL OR company_id = %s)
-            ORDER BY meli_stock_update ASC NULLS FIRST
+            SELECT pp.id FROM product_product pp
+            JOIN product_template pt ON pt.id = pp.product_tmpl_id
+            WHERE pp.meli_pub IS TRUE
+            AND pp.meli_id LIKE 'M%%'
+            AND (pt.company_id IS NULL OR pt.company_id = %s)
+            ORDER BY pp.meli_stock_update ASC NULLS FIRST
         """, (company.id,))
         product_ids = self.env['product.product'].browse([r[0] for r in self.env.cr.fetchall()])
 
@@ -2745,98 +2747,36 @@ class res_company(models.Model):
         }
 
     def meli_update_remote_price(self, meli=False):
-        company = self.env.user.company_id
-        company_domain = ['|',('company_id','=',False),('company_id','=',company.id)]
-        if (company.mercadolibre_cron_post_update_price):
-            auto_commit = not getattr(threading.current_thread(), 'testing', False)
-            #product_ids = self.env['product.product'].search([('meli_pub','=',True),('meli_id','!=',False),
-            #                                                  '|',('company_id','=',False),('company_id','=',company.id)])
-
-            product_ids_null = self.env['product.product'].search([
-                ('meli_pub','=',True),
-                ('meli_id','like','M%'),
-                ('meli_price_update','=',False)]
-                + company_domain, order='id asc')
-            product_ids_not_null = self.env['product.product'].search([
-                ('meli_pub','=',True),
-                ('meli_id','like','M%'),
-                ('meli_price_update','!=',False)]
-                + company_domain, order='meli_price_update asc')
-            product_ids = product_ids_null + product_ids_not_null
-
-            #_logger.info("product_ids price to update:" + str(product_ids))
-            #_logger.info("updating price #" + str(len(product_ids)) + " on " + str(company.name))
-
-            icommit = 0
-            icount = 0
-            maxcommits = len(product_ids)
-            topcommits = 80
-
-            #meli = self.env['meli.util'].get_new_instance(company)
-
-            if product_ids and meli:
-
-                internals = {
-                    "application_id": company.mercadolibre_client_id,
-                    "user_id": company.mercadolibre_seller_id,
-                    "topic": "internal",
-                    "resource": "meli_update_remote_price #"+str(maxcommits),
-                    "state": "PROCESSING"
-                }
-                noti = self.env["mercadolibre.notification"].start_internal_notification( internals )
-                logs = ""
-                errors = ""
-                try:
-                    if auto_commit:
-                        MeliCommit( self )
-                    for obj in product_ids:
-
-                        icommit+= 1
-                        icount+= 1
-                        #_logger.info( "Product remote to update: " + str(obj.id)  )
-                        if (obj.meli_id and icount<=topcommits):
-                            try:
-                                #_logger.info( "Update Price: #" + str(icount) +'/'+str(maxcommits)+ ' meli_id:'+str(obj.meli_id)  )
-                                with self.env.cr.savepoint():  # un caso P6: un ítem que falla no deshace a los demás
-                                    resjson = obj.product_post_price(meli=meli)
-                                logs+= str(obj.default_code)+" "+str(obj.meli_id)+": "+str(obj.meli_price)+"\n"
-                                if "error" in resjson:
-                                    errors+= str(obj.default_code)+" "+str(obj.meli_id)+" >> "+str(resjson)+"\n"
-
-                                if ((icommit==40 or (icount==maxcommits)) and 1==1):
-                                    noti.processing_errors = errors
-                                    noti.processing_logs = logs
-                                    noti.resource = "meli_update_remote_price #"+str(icount) +'/'+str(maxcommits)
-                                    #_logger.info("meli_update_remote_price commiting")
-                                    icommit=0
-                                    if auto_commit:
-                                        MeliCommit( self )
-
-                            except Exception as e:
-                                if getattr(e, 'pgcode', '') in ('40001', '40P01'):
-                                    raise  # serialización/deadlock: que lo maneje el reintento del cron
-                                _logger.info("meli_update_remote_price > Exception founded!")
-                                _logger.info(e, exc_info=True)
-                                logs+= str(obj.default_code)+" "+str(obj.meli_id)+": "+str(obj.meli_price)+", "
-                                #errors+= str(obj.default_code)+" "+str(obj.meli_id)+" >> "+str(e.args[0])+str(", ")
-                                errors+= str(obj.default_code)+" "+str(obj.meli_id)+" >> "+str(e)+"\n"
-                                # un caso P6: el savepoint del ítem ya deshizo SÓLO este ítem; los anteriores quedan registrados
-                                pass;
-
-                    noti.resource = "meli_update_remote_price #"+str(icount) +'/'+str(maxcommits)
-                    noti.stop_internal_notification(errors=errors,logs=logs)
-
-                except Exception as e:
-                    _logger.info("meli_update_remote_price > Exception founded!")
-                    _logger.info(e, exc_info=True)
-                    if auto_commit:
-                        self.env.cr.rollback()
-                    noti.stop_internal_notification( errors=errors , logs=logs )
-                    if auto_commit:
-                        MeliCommit( self )
-                    pass;
-
-        return {}
+        from .price_sync_policy import PriceOperation
+        company = self if len(self) == 1 else self.env.company
+        if not company.mercadolibre_cron_post_update_price:
+            return {}
+        operation = PriceOperation()
+        products = self.env['product.product'].with_company(company).with_context(acode_price_operation=operation)
+        domain = [('meli_pub', '=', True), ('meli_id', 'like', 'M%'),
+                  '|', ('company_id', '=', False), ('company_id', '=', company.id)]
+        # Preserve the old rotation: never-attempted first, then oldest attempt.
+        pending = products.search(domain + [('meli_price_update', '=', False)], order='id', limit=80)
+        remaining = products.search(domain + [('meli_price_update', '!=', False)],
+                                    order='meli_price_update,id', limit=80 - len(pending)) if len(pending) < 80 else products.browse()
+        batch = pending + remaining
+        if not batch:
+            return {}
+        meli = meli or self.env['meli.util'].get_new_instance(company)
+        notification = self.env['mercadolibre.notification'].with_company(company).start_internal_notification({
+            'application_id': company.mercadolibre_client_id,
+            'user_id': company.mercadolibre_seller_id, 'topic': 'internal',
+            'resource': 'meli_update_remote_price #%s' % len(batch), 'state': 'PROCESSING'})
+        action = batch._meli_price_batch(meli=meli)
+        results = operation.results
+        logs = '\n'.join('%s: [%s] %s' % (r.get('requested_item_id'), r['state'], r['message'])
+                         for r in results.values())
+        errors = '\n'.join('%s: [%s]' % (r.get('requested_item_id'), r['state'])
+                           for r in results.values() if r['state'] not in ('synced', 'skipped_automation', 'skipped_automation_paused'))
+        notification.stop_internal_notification(errors=errors, logs=logs + '\n' + action['params']['message'])
+        if errors:
+            notification.state = 'FAILED'
+        return action
 
     def meli_notifications(self, data=False):
         company = self

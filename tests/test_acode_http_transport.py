@@ -85,6 +85,30 @@ class TestHttpTransport(unittest.TestCase):
             method.return_value = result
             method.side_effect = error
 
+    def test_protected_writes_disable_replay_and_restore_adapter(self):
+        adapter = HTTPAdapter(max_retries=Retry(total=3, status_forcelist=[429, 503]))
+        original = adapter.max_retries
+        self.session.get_adapter.return_value = adapter
+        for verb in ('put', 'post'):
+            def send(url, **kwargs):
+                self.assertEqual(adapter.max_retries.total, 0)
+                self.assertFalse(kwargs['allow_redirects'])
+                self.assertEqual(url, 'https://example.invalid/proxy/items/MLA1')
+                return response(200, {'id': 'MLA1'})
+            getattr(self.session, verb).side_effect = send
+            getattr(self.client, verb + '_mini')('/items/MLA1', {'price': 100}, no_retry=True)
+            self.assertIs(adapter.max_retries, original)
+            self.assertTrue(self.client.snapshot().ok)
+            getattr(self.session, verb).side_effect = requests.Timeout('synthetic')
+            getattr(self.client, verb + '_mini')('/items/MLA1', {'price': 100}, no_retry=True)
+            self.assertIs(adapter.max_retries, original)
+            self.assertEqual(self.client.snapshot().error_kind, 'transport')
+        self.session.put.side_effect = None
+        self.session.put.return_value = response(200, {})
+        self.client.put_mini('/items/MLA1', {'title': 'Synthetic'})
+        self.assertTrue(self.session.put.call_args.kwargs['allow_redirects'])
+        self.assertIs(adapter.max_retries, original)
+
     def test_initial_state_is_per_instance(self):
         other = Client(self.config)
         self.assertIsNone(self.client.status_code)

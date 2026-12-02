@@ -20,7 +20,7 @@
 ##############################################################################
 
 from odoo import fields, models, api
-from .shipment_contract import ShipmentContractError, normalize_shipment, normalize_history, shipment_actionable
+from .shipment_contract import ShipmentContractError, normalize_shipment, normalize_history, shipment_actionable, normalize_shipment_orders
 from odoo.tools import html_escape
 from odoo.exceptions import UserError
 from odoo.tools.translate import _
@@ -7012,6 +7012,26 @@ class mercadolibre_orders(models.Model):
             order._meli_apply_seller_coupon_mode(config=config)  # 26.342: 'collected' no resta el descuento
             meli_order_fields['meli_discount_seller_amount'] = order.discount_seller_amount or 0.0
 
+        # A shipment can group several orders even without the legacy pack_order
+        # tag. Decide before creating/updating a sale, using S01 and S02's cache.
+        shipment_has_multiple_orders = False
+        if order and order.shipping_id and meli.access_token != 'PASIVA':
+            try:
+                refs = normalize_shipment_orders(
+                    shipment_obj._meli_shipment_resource_json(
+                        meli, order.shipping_id, 'orders', cache=shipment_cache),
+                    config.mercadolibre_seller_id)
+                if str(order.order_id) not in refs['order_ids']:
+                    raise ShipmentContractError('orders', 'principal_order_missing')
+                shipment_has_multiple_orders = len(refs['order_ids']) > 1
+                if shipment_has_multiple_orders:
+                    if sorder and set((sorder.meli_order_id or '').split(',')) != set(refs['order_ids']):
+                        raise ShipmentContractError('orders', 'existing_sale_members_incomplete')
+                    order.pack_order = True
+            except ShipmentContractError as exc:
+                _logger.warning('Shipment associations pending before sale: %s', exc)
+                return {'error': str(exc), 'shipment_pending': True}
+
         if (sorder and sorder.id):
             #_logger.info("Updating sale.order: %s" % (sorder.id))
             if (sorder.state in ['sale','done']) or ("locked" in sorder._fields and sorder.locked):
@@ -7040,7 +7060,7 @@ class mercadolibre_orders(models.Model):
             if (config.mercadolibre_seller_team):
                 meli_order_fields["team_id"] = config.mercadolibre_seller_team.id
 
-            if 'pack_order' in order_json["tags"] and order and order.shipping_id:
+            if (shipment_has_multiple_orders or 'pack_order' in order_json["tags"]) and order and order.shipping_id:
                 #_logger.info("Pack Order, dont create sale.order, leave it to mercadolibre.shipment")
                 if not order.sale_order:
                     meli_message_post(order, "Pack Order, dont create sale.order, leave it to mercadolibre.shipment", config=config)

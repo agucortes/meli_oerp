@@ -13,6 +13,7 @@ from . import import_lock
 from . import company
 from . import product_image
 from . import product
+from . import price_sync
 from . import category
 from . import banner
 from . import posting

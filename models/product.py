@@ -176,7 +176,7 @@ class product_template(models.Model):
 
     def product_template_post(self):
         product_obj = self.env['product.template']
-        company = self.env.user.company_id
+        company = self.env.company
         warningobj = self.env['meli.warning']
 
         meli = self.env['meli.util'].get_new_instance(company)
@@ -186,15 +186,16 @@ class product_template(models.Model):
         _logger.info("Product Template Post")
         _logger.info(self.env.context)
 
-        custom_context = {}
+        operation = self.env['product.product']._meli_price_operation()
+        custom_context = dict(self.env.context, acode_price_operation=operation)
         force_meli_pub = False
         force_meli_active = False
         if ("force_meli_pub" in self.env.context):
             force_meli_pub = self.env.context.get("force_meli_pub")
-            custom_context = { "force_meli_pub": force_meli_pub, "force_meli_active": force_meli_active }
+            custom_context.update(force_meli_pub=force_meli_pub, force_meli_active=force_meli_active)
         if ("force_meli_active" in self.env.context):
             force_meli_active = self.env.context.get("force_meli_active")
-            custom_context = { "force_meli_pub": force_meli_pub, "force_meli_active": force_meli_active }
+            custom_context.update(force_meli_pub=force_meli_pub, force_meli_active=force_meli_active)
         _logger.info(custom_context)
 
         ret = {}
@@ -914,25 +915,8 @@ class product_template(models.Model):
                 res.append(r)
         return res
 
-    def product_template_post_price( self, context=None, meli=None ):
-        _logger.info("base product.template: product_template_post_price")
-        custom_context = {}
-        context = context or self.env.context
-        force_meli_pub = False
-        force_meli_active = False
-        if ("force_meli_pub" in context):
-            force_meli_pub = context.get("force_meli_pub")
-            custom_context = { "force_meli_pub": force_meli_pub, "force_meli_active": force_meli_active }
-        if ("force_meli_active" in context):
-            force_meli_active = context.get("force_meli_active")
-            custom_context = { "force_meli_pub": force_meli_pub, "force_meli_active": force_meli_active }
-        _logger.info(custom_context)
-        res = []
-        for productT in self:
-            for variant in productT.product_variant_ids:
-                r = variant.with_context(custom_context).product_post_price(meli=meli)
-                res.append(r)
-        return res
+    def product_template_post_price(self, context=None, meli=None):
+        return self.mapped('product_variant_ids')._meli_price_batch(meli=meli)
 
     def product_template_post_title( self, context=None, meli=None ):
         # Empuja SOLO el título (no el producto completo) a MercadoLibre. Espejo de
@@ -1503,9 +1487,9 @@ class product_product(models.Model):
         return currency.decimal_places
 
     def set_meli_price( self, meli=None, config=None, plist=None ):
-        company = self.env.user.company_id
+        company = self.env.company
         config = config or company
-        company = (config and 'company_id' in config._fields and config.company_id) or company
+        company = config if config._name == 'res.company' else (getattr(config, 'company_id', False) or company)
         product = self
         product_tmpl = product.product_tmpl_id
         #_logger.info("set_meli_price: "+str(product_tmpl.list_price)+ " >> "+str(product_tmpl.display_name)+": "+str(product_tmpl.meli_price)+" | "+str(product.display_name)+": "+str(product.meli_price) )
@@ -3804,7 +3788,9 @@ class product_product(models.Model):
         GRID_ROW_SIZE_id = None
         #_logger.info("_update_row_size_grid_attribute var_info:"+str(var_info))
 
-        attribute_combinations = (var_info and "attribute_combinations" in var_info and var_info["attribute_combinations"])
+        # The single-variation publisher supplies an update payload without
+        # combinations. It has no size-grid event to process in that case.
+        attribute_combinations = (var_info or {}).get('attribute_combinations') or []
 
         for att_comb in attribute_combinations:
             #_logger.info("_update_row_size_grid_attribute att_comb:"+str(att_comb))
@@ -3994,7 +3980,21 @@ class product_product(models.Model):
                          {k: attributes_ids[k] for k in added})
         return added
 
-    def _product_post( self, meli=None, config=None ):
+    def _product_post(self, meli=None, config=None):
+        operation = self._meli_price_operation()
+        company = config or self.env.company
+        product = self.with_company(company).with_context(acode_price_operation=operation)
+        if meli is None:
+            meli = self.env['meli.util'].get_new_instance(company)
+            if meli.need_login():
+                return meli.redirect_login()
+        result = product._meli_product_post_impl(meli=meli, config=company)
+        price_result = operation.results.get(self.id)
+        if price_result and isinstance(result, dict):
+            result = dict(result, price_sync=price_result, state=price_result['state'])
+        return result
+
+    def _meli_product_post_impl( self, meli=None, config=None ):
 
         #import pdb;pdb.set_trace();
         _logger.info('[DEBUG] product_post')
@@ -4033,6 +4033,11 @@ class product_product(models.Model):
             response = meli.get("/items/%s" % product.meli_id, {'access_token':meli.access_token, 'include_attributes': 'all' })
             if (response):
                 productjson = response.json()
+                snapshot = response.snapshot() if hasattr(response, 'snapshot') else None
+                if snapshot and snapshot.ok and config._name == 'res.company':
+                    product._meli_price_operation().put(
+                        ('item', config.id, str(config.mercadolibre_seller_id), product.meli_id),
+                        snapshot.json())
 
         #check from company's default
         #_product_post_set_template_configuration
@@ -4650,7 +4655,7 @@ class product_product(models.Model):
                                         _logger.info(var_info)
 
                         _logger.info(varias)
-                        responsevar = product.meli_id and meli.put_mini("/items/"+product.meli_id, varias, {'access_token':meli.access_token})
+                        responsevar = product.meli_id and product._meli_execute_item_write(meli, 'put', "/items/"+product.meli_id, varias, config=config)
                         rjsonv = responsevar and responsevar.json()
                         _logger.info(rjsonv)
                         if (rjsonv and "error" in rjsonv):
@@ -4678,7 +4683,7 @@ class product_product(models.Model):
                         del body['available_quantity']
                         del body["pictures"]
                         _logger.info("update post 1:"+str(body))
-                        resbody = product.meli_id and meli.put_mini("/items/"+product.meli_id, body, {'access_token':meli.access_token})
+                        resbody = product.meli_id and product._meli_execute_item_write(meli, 'put', "/items/"+product.meli_id, body, config=config)
                         #_logger.info(str(resbody and resbody.json()))
                          #responsevar = meli.put("/items/"+product.meli_id, {"initial_quantity": product.meli_available_quantity, "available_quantity": product.meli_available_quantity }, {'access_token':meli.access_token})
                          #_logger.debug(responsevar)
@@ -4745,7 +4750,7 @@ class product_product(models.Model):
                     product.meli_id_variation = productjson["variations"][ix]["id"]
 
                 _logger.info(varias)
-                responsevar = product.meli_id and meli.put_mini("/items/"+product.meli_id, varias, {'access_token':meli.access_token})
+                responsevar = product.meli_id and product._meli_execute_item_write(meli, 'put', "/items/"+product.meli_id, varias, config=config)
                 _logger.info(str(responsevar and responsevar.json()))
                 #_logger.debug(responsevar.json())
                 resdes = product.meli_id and meli.put_mini("/items/"+product.meli_id+"/description", bodydescription, {'access_token':meli.access_token})
@@ -4754,7 +4759,7 @@ class product_product(models.Model):
                 del body['available_quantity']
                 del body["pictures"]
                 _logger.info("update post 2:"+str(body))
-                resbody = product.meli_id and meli.put_mini("/items/"+product.meli_id, body, {'access_token':meli.access_token})
+                resbody = product.meli_id and product._meli_execute_item_write(meli, 'put', "/items/"+product.meli_id, body, config=config)
                 _logger.info(str(resbody and resbody.json()))
                 return {}
 
@@ -4772,7 +4777,7 @@ class product_product(models.Model):
                 rjsondes = resdescription.json()
                 _logger.info("rjsondes:"+str(rjsondes))
 
-                response = meli.put_mini("/items/"+str(product.meli_id), body, {'access_token':meli.access_token})
+                response = product._meli_execute_item_write(meli, 'put', "/items/"+str(product.meli_id), body, config=config)
                 _logger.info("put response:"+str(response))
                 rjson = response.json()
                 _logger.info("put response json:"+str(response.json()))
@@ -4780,7 +4785,7 @@ class product_product(models.Model):
             else:
                 assign_img = True and product.meli_imagen_id
                 _logger.info("first post:" + str(body))
-                response = meli.post("/items", body, {'access_token':meli.access_token})
+                response = product._meli_execute_item_write(meli, 'post', "/items", body, config=config)
                 rjson = response.json()
                 _logger.info("rjson:"+str(rjson))
 
@@ -5004,7 +5009,7 @@ class product_product(models.Model):
                             addvar["price"] = same_price
                             #_logger.info("Add variation!")
                             #_logger.info(addvar)
-                            responsevar = meli.post("/items/"+product.meli_id+"/variations", addvar, {'access_token':meli.access_token})
+                            responsevar = product._meli_execute_item_write(meli, 'post', "/items/"+product.meli_id+"/variations", addvar, config=config)
                             if responsevar:
                                 _logger.info(responsevar.json())
                                 rjson = responsevar.json()
@@ -5127,116 +5132,52 @@ class product_product(models.Model):
 
 
     def product_post_price(self, context=None, meli=None):
-        context = context or self.env.context
-        company = get_company_selected( self, context=context )
-
-        warningobj = self.env['meli.warning']
-
-        product_obj = self.env['product.product']
-        product = self
-        product_tmpl = self.product_tmpl_id
-
-        if not product.meli_id:
-            return {}
-
-        if not meli:
-            meli = self.env['meli.util'].get_new_instance(company)
-            if meli.need_login():
-                return meli.redirect_login()
-
-        product.set_meli_price()
-
-        meli_id = product.meli_id
-        meli_id_variation = product.meli_id_variation
-        meli_price = product.meli_price
-        meli_currency = product.meli_currency or product_tmpl.meli_currency
-
-        fields = {
-            "price": meli_price
-        }
-
-        fields_cur = {}
-
-        pjson = False
-
-        if (meli_id):
-            response = meli.get("/items/%s" % (str(meli_id)), {'access_token':meli.access_token})
-            if (response):
-                pjson = response.json()
-
-        if pjson and "currency_id" in pjson:
-            if meli_currency and str(pjson["currency_id"])!=str(meli_currency):
-                fields_cur = {
-                    "currency_id": meli_currency
-                }
-                fields.update(fields_cur)
-
-        if (meli_id and not meli_id_variation and pjson):
-            #_logger.info("meli:"+str(meli))
-            if "variations" in pjson:
-                if (len(pjson["variations"])==1):
-                    meli_id_variation = pjson["variations"][0]["id"]
-                    product.meli_id_variation = meli_id_variation
-
-        if (meli_id_variation):
-            if "variations" in pjson:
-                vars = []
-                for varx in pjson["variations"]:
-                #_logger.info("Posting using product.meli_id_variation")
-                    var = {
-                        "id": varx["id"],
-                        "price": meli_price,
-                        #"picture_ids": ['806634-MLM<id>_092018', '928808-MLM<id>_092018', '643737-MLM<id>_092018', '934652-MLM<id>_092018']
-                    }
-                    vars.append(var)
-                _logger.info("product_post_price (variations):"+str(vars))
-
-                fields = { "variations": vars }
-                if fields_cur:
-                    fields.update(fields_cur)
-
-                #responsevar = meli.put("/items/"+str(meli_id)+'/variations/'+str( meli_id_variation ), var, {'access_token':meli.access_token})
-                responsevar = meli.put_mini("/items/"+str(meli_id), fields, {'access_token':meli.access_token})
-                if (responsevar):
-                    rjson = responsevar.json()
-                    if rjson:
-                        #_logger.info('rjson'+str(rjson))
-                        if "error" in rjson:
-                            _logger.error(rjson)
-                            self.meli_price_error = str(rjson)
-                            self.meli_price_update = ml_datetime( str( datetime.now() ) )
-                            self.product_tmpl_id.meli_price_error = self.meli_price_error
-                            return rjson
-                        if ('price' in rjson):
-                            _logger.info( "Posted price ok (variations)" + str(meli_id) + ": " + str(rjson['price']) )
-                        else:
-                            _logger.info( "Posted price ok (variations)" + str(meli_id) + ": " + str('variations' in rjson and rjson['variations']))
-
-
-        else:
-            _logger.info("product_post_price (single):"+str(fields))
-            response = meli.put_mini("/items/"+str(meli_id), fields, {'access_token':meli.access_token})
-            if response:
-                rjson = response.json()
-                if rjson and "error" in rjson:
-                    _logger.error(rjson)
-                    self.meli_price_error = str(rjson)
-                    self.meli_price_update = ml_datetime( str( datetime.now() ) )
-                    self.product_tmpl_id.meli_price_error = self.meli_price_error
-                    return rjson
-                _logger.info( "Posted price ok (single)" + str(rjson))
-                if (rjson and len(rjson) and 'price' in rjson):
-                    _logger.info( "Posted price ok (single)" + str(meli_id) + ": " + str(rjson['price']) )
-                self.meli_price_error = 'ok'
-                self.meli_price_update = ml_datetime( str( datetime.now() ) )
-                self.product_tmpl_id.meli_price_error = self.meli_price_error
-                self.product_tmpl_id.meli_price_update = self.meli_price_update
-
-        self.meli_price_update = ml_datetime( str( datetime.now() ) )
-        self.product_tmpl_id.meli_price_error = self.meli_price_error
-        self.product_tmpl_id.meli_price_update = self.meli_price_update
-
-        return {}
+        self.ensure_one()
+        operation = self._meli_price_operation()
+        product = self.with_context(acode_price_operation=operation)
+        company = get_company_selected(self, context=context)
+        product = product.with_company(company)
+        product.set_meli_price(config=company)
+        result = {'state': 'deferred', 'requested_item_id': product.meli_id or None,
+                  'write_attempted': False}
+        account = (company.id, str(company.mercadolibre_seller_id))
+        if product.meli_id and account not in operation.rate_limited:
+            meli = meli or self.env['meli.util'].get_new_instance(company)
+            if not getattr(meli, 'supports_price_write_no_retry', False) and hasattr(meli, '_nosdk_para_escritura'):
+                meli = meli._nosdk_para_escritura()
+            if (getattr(meli, 'supports_price_write_no_retry', False)
+                    and str(getattr(meli, 'seller_id', '')) == account[1]):
+                key = ('item', *account, product.meli_id)
+                pjson = operation.get(key)
+                if pjson is None:
+                    response = product._meli_price_snapshot(meli, 'get', '/items/' + product.meli_id)
+                    if response.status_code == 429:
+                        operation.rate_limited[account] = response.response_headers.get('retry-after')
+                    pjson = response.json() if response.ok else None
+                    if pjson is not None:
+                        operation.put(key, pjson)
+                if isinstance(pjson, dict) and not pjson.get('error'):
+                    currency = product.meli_currency or product.product_tmpl_id.meli_currency or company.currency_id.name
+                    payload = {'price': product.meli_price}
+                    variants = pjson.get('variations')
+                    valid = variants is None or isinstance(variants, list)
+                    if variants and valid:
+                        valid = all(isinstance(v, dict) and v.get('id') for v in variants)
+                        if valid:
+                            payload = {'variations': [{'id': v['id'], 'price': product.meli_price} for v in variants]}
+                    if currency != pjson.get('currency_id'):
+                        payload['currency_id'] = currency
+                    if valid:
+                        reply = product._meli_execute_item_write(meli, 'put', '/items/' + product.meli_id,
+                                                                 payload, config=company)
+                        result = reply.price_sync
+        if product.id not in operation.results:
+            result = product._meli_record_price_sync_result(result, operation)
+        action = product._meli_price_notice(operation)
+        action.update(state=result['state'], price_sync=result)
+        if result['state'] in ('failed', 'mismatch', 'conflict', 'partial_failure'):
+            action['error'] = result['state']
+        return action
 
     def product_post_title(self, context=None, meli=None):
         # Empuja SOLO el título de la publicación a ML (no el producto completo).

@@ -23,7 +23,10 @@ class TestFullReturnLegacy(TransactionCase):
         cls.wh = cls.env["stock.warehouse"].search([("company_id", "=", cls.co.id)], limit=1)
         cls.cust = cls.env["res.partner"].create({"name": "Comprador ML 607"})
         cls.co.mercadolibre_return_mode = "done"
-        cls.co.mercadolibre_invoice_cancel_mode = "manual"
+        # Community uses the production fallback "manual" when this optional
+        # field is absent; keep the same policy without inventing a field.
+        if "mercadolibre_invoice_cancel_mode" in cls.co._fields:
+            cls.co.mercadolibre_invoice_cancel_mode = "manual"
         cls.co.mercadolibre_cancel_mode = "legacy"
         if "mercadolibre_cancel_auto_from" in cls.co._fields:
             cls.co.mercadolibre_cancel_auto_from = False

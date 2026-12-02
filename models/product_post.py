@@ -67,7 +67,7 @@ class product_template_post(models.TransientModel):
     def product_template_post(self, context=None):
 
         context = context or self.env.context
-        company = self.env.user.company_id
+        company = self.env.company
         product_ids = ('active_ids' in context and context['active_ids']) or []
         product_obj = self.env['product.template']
 
@@ -77,10 +77,14 @@ class product_template_post(models.TransientModel):
         if meli.need_login():
             return meli.redirect_login()
 
+        operation = self.env['product.product']._meli_price_operation()
+        product_obj = product_obj.with_context(acode_price_operation=operation)
         res = {}
         _logger.info("context in product_template_post:")
         _logger.info(self.env.context)
         custom_context = {
+            'acode_price_operation': operation,
+            'allowed_company_ids': self.env.context.get('allowed_company_ids', [company.id]),
             'force_meli_pub': self.force_meli_pub,
             'force_meli_active': self.force_meli_active,
             'force_meli_variant': self.force_meli_variant,
@@ -90,6 +94,13 @@ class product_template_post(models.TransientModel):
             'action_pause': self.action_pause
         }
         posted_products = 0
+        if self.post_price and not self.post_stock and not self.post_title and not self.action_pause:
+            selected = product_obj.browse(product_ids)
+            if self.force_meli_pub:
+                selected.write({'meli_pub': True})
+            selected = selected.filtered('meli_pub')
+            variants = selected.mapped('product_variant_ids') if selected._name == 'product.template' else selected
+            return variants.with_context(acode_price_operation=operation)._meli_price_batch(meli=meli)
         for product_id in product_ids:
             product = product_obj.browse(product_id)
             if (product):
@@ -122,6 +133,8 @@ class product_template_post(models.TransientModel):
         if (posted_products==0 and not 'name' in res):
             res = warningobj.info( title='MELI WARNING', message="Se intentaron publicar 0 productos. Debe forzar las publicaciones o marcar el producto con el campo Meli Publication, debajo del titulo.", message_html="" )
 
+        if operation.results:
+            return self.env['product.product']._meli_price_notice(operation)
         return res
 
 
@@ -197,7 +210,7 @@ class product_post(models.TransientModel):
 
     def product_post(self, context=None):
         context = context or self.env.context
-        company = self.env.user.company_id
+        company = self.env.company
         product_ids = ('active_ids' in context and context['active_ids']) or []
         product_obj = self.env['product.product']
 
@@ -207,7 +220,16 @@ class product_post(models.TransientModel):
         if meli.need_login():
             return meli.redirect_login()
 
+        operation = self.env['product.product']._meli_price_operation()
+        product_obj = product_obj.with_context(acode_price_operation=operation)
         res = {}
+        if self.post_price and not self.post_stock and not self.post_title and not self.action_pause:
+            selected = product_obj.browse(product_ids)
+            if self.force_meli_pub:
+                selected.write({'meli_pub': True})
+            selected = selected.filtered('meli_pub')
+            variants = selected.mapped('product_variant_ids') if selected._name == 'product.template' else selected
+            return variants.with_context(acode_price_operation=operation)._meli_price_batch(meli=meli)
         for product_id in product_ids:
             product = product_obj.browse(product_id)
             #import pdb;pdb.set_trace();
@@ -236,6 +258,8 @@ class product_post(models.TransientModel):
             if res and 'name' in res:
                 return res
 
+        if operation.results:
+            return self.env['product.product']._meli_price_notice(operation)
         return res
 
 

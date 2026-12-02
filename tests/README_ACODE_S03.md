@@ -1,5 +1,10 @@
 # S03 — Integración de envíos con los consumidores de Odoo
 
+Actualización posterior: [validación S04 del 2026-12-01](README_ACODE_S04.md).
+Ese informe registra la instalación/actualización, reporte HTML y conexiones
+independientes ya comprobados, y los pendientes actuales. Los resultados y
+límites que siguen corresponden a la revisión histórica del 2026-11-27.
+
 Fecha de revisión: 2026-11-27. Rama: `18.0`.
 HEAD al retomar: `cf0bb76248d7637c57a8afce82ec5340d6569e96`.
 Versión del manifest: `18.0.26.376.1`. Runtime: Odoo Community 18.0 local,

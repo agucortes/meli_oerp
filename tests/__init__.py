@@ -55,3 +55,7 @@ from . import test_s02_shipment_orm
 from . import test_settings_orm
 from . import test_s03_shipment_orm
 from . import test_s04_shipment_flow
+
+from . import test_price_sync_orm
+
+from . import test_price_actions_orm

@@ -4,6 +4,7 @@ import json
 from unittest.mock import patch
 
 import requests
+from lxml import html as html_parser
 from odoo.addons.account.tests.common import AccountTestInvoicingCommon
 from odoo.tests import tagged
 from . import test_s03_shipment_orm as s03
@@ -116,6 +117,15 @@ class TestAcodeShipmentFlow(s03.TestAcodeShipmentS03, AccountTestInvoicingCommon
         html, _ = self.env['ir.actions.report']._render_qweb_html(
             'meli_oerp.report_invoice_shipment_view', invoice.ids)
         self.assertIn(b'Calle de Prueba 123', html if isinstance(html, bytes) else html.encode())
+        self.assertFalse(html_parser.fromstring(html).xpath('//img[@title="900000001"]'))
+        # Synthetic one-pixel PNG; exercise the image branch, not only its absence.
+        shipment.write({'pdfimage_filename': 'synthetic.png', 'pdfimage_file':
+            b'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII='})
+        html, _ = self.env['ir.actions.report']._render_qweb_html(
+            'meli_oerp.report_invoice_shipment_view', invoice.ids)
+        images = html_parser.fromstring(html).xpath('//img[@title="900000001"]')
+        self.assertEqual(len(images), 1)
+        self.assertTrue(images[0].get('src').startswith('data:image/png;base64,'))
 
     def test_invoice_without_shipment_has_empty_report_contract(self):
         invoice = self.env['account.move'].create({'move_type': 'out_invoice', 'partner_id': self.partner.id})
@@ -141,10 +151,12 @@ class TestAcodeShipmentFlow(s03.TestAcodeShipmentS03, AccountTestInvoicingCommon
             'company_id': other_company.id, 'move_type': 'out_invoice', 'invoice_origin': sale.name})
         self.assertFalse(other_invoice._get_meli_shipment())
 
-    def test_pack_import_waits_for_both_orders_then_is_idempotent(self):
+    def _pack_flow(self, tagged_pack=False):
         refs = deepcopy(self.routes['orders'])
         first = self._remote_order()
         first['pack_id'] = int(refs[0]['pack_id'])
+        if tagged_pack:
+            first['tags'].append('pack_order')
         second = deepcopy(first)
         second['id'] = int(refs[1]['order_id'])
         second['order_items'][0]['quantity'] = 2
@@ -169,6 +181,13 @@ class TestAcodeShipmentFlow(s03.TestAcodeShipmentS03, AccountTestInvoicingCommon
         self._import_remote(first)
         self._import_remote(second)
         self.assertEqual((sale.order_line.ids, shipment.shipment_items.ids), before)
+        self.assertEqual(len(self.env['sale.order'].search([('meli_order_id', '=', ','.join(order_ids))])), 1)
+
+    def test_pack_import_waits_for_both_orders_then_is_idempotent(self):
+        self._pack_flow()
+
+    def test_pack_tag_retains_original_behavior(self):
+        self._pack_flow(tagged_pack=True)
 
 
 # Reuse setup/transport helpers, not the parent's tests or their class-level tags.

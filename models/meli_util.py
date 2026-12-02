@@ -338,6 +338,7 @@ class MeliApiNoSDK:
     AUTH_URL = "https://auth.mercadolibre.com.ar/authorization"
     # el token se pide al host de la instancia (meli_api_url), no a uno fijo.
     TOKEN_PATH = "oauth/token"
+    supports_price_write_no_retry = True
 
     needlogin_state = True
 
@@ -502,6 +503,24 @@ class MeliApiNoSDK:
         if path.startswith("http://") or path.startswith("https://"):
             return path
         return self.base_url.rstrip("/") + "/" + path.lstrip("/")
+
+    def _send_write(self, method, url, no_retry=False, **kwargs):
+        """Opt-in for protected price writes; restore this sequential client's
+        adapter even on exceptions. Other requests retain their retry policy.
+        Redirects are disabled too, since 307/308 can replay a write.
+        """
+        send = getattr(self._session, method)
+        if not no_retry:
+            return send(url, **kwargs)
+        from urllib3.util.retry import Retry
+        adapter = self._session.get_adapter(url)
+        previous = adapter.max_retries
+        try:
+            adapter.max_retries = Retry(total=0, connect=0, read=0, status=0, redirect=0)
+            kwargs['allow_redirects'] = False
+            return send(url, **kwargs)
+        finally:
+            adapter.max_retries = previous
 
     def _parse_response(self, resp):
         """Parsea la respuesta HTTP a JSON o texto.
@@ -689,8 +708,9 @@ class MeliApiNoSDK:
         final_headers.update(headers)
 
         try:
-            resp = self._session.post(
+            resp = self._send_write('post',
                 url,
+                no_retry=kwargs.get('no_retry', False),
                 headers=final_headers,
                 json=body if (isinstance(body, (dict, list)) and not files) else None,
                 data=None if (isinstance(body, (dict, list)) and not files) else body,
@@ -729,7 +749,8 @@ class MeliApiNoSDK:
         desconocidos de forma segura."""
         import time as _time_module
         _t_start = _time_module.time() if MeliApiNoSDK._benchmark_enabled else 0
-        result = self.post(path, body, params, extra_headers=extra_headers)
+        result = self.post(path, body, params, extra_headers=extra_headers,
+                           no_retry=kwargs.get('no_retry', False))
         if MeliApiNoSDK._benchmark_enabled:
             self._record_benchmark('post_mini', path, _time_module.time() - _t_start)
         return result
@@ -764,8 +785,9 @@ class MeliApiNoSDK:
         final_headers.update(headers)
 
         try:
-            resp = self._session.put(
+            resp = self._send_write('put',
                 url,
+                no_retry=kwargs.get('no_retry', False),
                 headers=final_headers,
                 json=body if isinstance(body, (dict, list)) else None,
                 data=None if isinstance(body, (dict, list)) else body,
@@ -803,7 +825,8 @@ class MeliApiNoSDK:
         desconocidos de forma segura."""
         import time as _time_module
         _t_start = _time_module.time() if MeliApiNoSDK._benchmark_enabled else 0
-        result = self.put(path, body, params, extra_headers=extra_headers)
+        result = self.put(path, body, params, extra_headers=extra_headers,
+                          no_retry=kwargs.get('no_retry', False))
         if MeliApiNoSDK._benchmark_enabled:
             self._record_benchmark('put_mini', path, _time_module.time() - _t_start)
         return result

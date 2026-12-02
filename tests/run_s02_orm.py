@@ -21,6 +21,8 @@ import requests
 
 ROOT = Path(__file__).resolve().parents[1]
 PROJECT = ROOT.parents[1]
+test_addon = os.environ.get('ACODE_TEST_ADDON', 'meli_oerp')
+assert test_addon in ('meli_oerp', 'acode_meli_stock'), 'Only local ACode test addons are allowed'
 sys.path.insert(0, str(PROJECT / 'odoo18'))
 name = 'meli_s02_test_' + uuid.uuid4().hex[:12]
 assert name.startswith('meli_s02_test_')
@@ -76,7 +78,7 @@ try:
                     '--db_password=' + (connection['password'] or ''),
                     '--addons-path=' + ','.join(map(str, [PROJECT / 'odoo18/addons', ROOT.parent])),
                     '--data-dir=' + work, '--without-demo=all', '-i',
-                    'meli_oerp,sale_margin' if os.environ.get('ACODE_WITH_SALE_MARGIN') == '1' else 'meli_oerp',
+                    test_addon + ',sale_margin' if os.environ.get('ACODE_WITH_SALE_MARGIN') == '1' else test_addon,
                     '--test-enable', '--test-tags=' + os.environ.get('ACODE_TEST_TAGS', 'acode_s02'),
                     '--stop-after-init', '--max-cron-threads=0', '--no-http',
                     '--log-level=test', '--db-filter=^' + name + '$']
@@ -93,19 +95,26 @@ try:
                         if phase in ('install', 'update'):
                             if phase == 'update':
                                 flag = sys.argv.index('-i')
-                                sys.argv[flag:flag + 2] = ['-u', 'meli_oerp']
+                                update_addons = 'meli_oerp,acode_meli_stock' if test_addon == 'acode_meli_stock' else test_addon
+                                sys.argv[flag:flag + 2] = ['-u', update_addons]
                             main()
                         else:
-                            from _s04_upgrade_support import seed, verify
                             args = sys.argv[1:]
                             flag = args.index('-i')
                             del args[flag:flag + 2]
                             args = [a for a in args if a != '--test-enable' and not a.startswith('--test-tags=')]
                             odoo.tools.config.parse_config(args)
                             registry = odoo.modules.registry.Registry.new(name)
+                            if test_addon == 'acode_meli_stock':
+                                from odoo.addons.acode_meli_stock.tests.upgrade_support import seed, verify
+                            else:
+                                from _s04_upgrade_support import seed, verify
                             with registry.cursor() as cr:
                                 env = odoo.api.Environment(cr, odoo.SUPERUSER_ID, {})
                                 (seed if phase == 'seed' else verify)(env)
+                                if 'acode_price' in os.environ.get('ACODE_TEST_TAGS', '').split(','):
+                                    from _price_upgrade_support import seed as price_seed, verify as price_verify
+                                    (price_seed if phase == 'seed' else price_verify)(env)
                     except SystemExit as exc:
                         code = exc.code if isinstance(exc.code, int) else int(bool(exc.code))
                     except BaseException:
